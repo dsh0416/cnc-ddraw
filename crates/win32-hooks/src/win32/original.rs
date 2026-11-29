@@ -19,8 +19,9 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::WindowsAndMessaging::{DLGPROC, DLGTEMPLATE};
 
 use super::hotpatch::HotpatchSite;
-use crate::window::{bound_hwnd, hooks};
+use crate::window::{bound_hwnd, hooks, is_scaling_active};
 
+mod client_origin_import;
 mod road_rash_text;
 pub use road_rash_text::prepare_road_rash_text;
 
@@ -42,6 +43,46 @@ impl GameImages {
 
 static GAME_IMAGES: OnceLock<GameImages> = OnceLock::new();
 static INSTALL: Mutex<()> = Mutex::new(());
+static GAME_CLIENT_TO_SCREEN: OnceLock<ClientToScreen::Proc> = OnceLock::new();
+
+fn install_game_client_origin(module: HMODULE) -> Result<()> {
+    let exe = std::env::current_exe().ok();
+    let name = exe.as_deref().and_then(std::path::Path::file_name);
+    if !name.is_some_and(|name| {
+        ["gamemd.exe", "gamemd-spawn.exe", "ra2md.exe"]
+            .iter()
+            .any(|exe| name.eq_ignore_ascii_case(exe))
+    }) {
+        return Ok(());
+    }
+
+    // Yuri's Revenge (including Mental Omega) adds ClientToScreen's result to
+    // coordinates in its locked primary surface. Route that executable import
+    // even when the USER32 export cannot be hotpatched or is reached via a shim.
+    let Some(slot) = client_origin_import::find(module)? else {
+        crate::compat::log_msg("Game ClientToScreen import not found");
+        return Ok(());
+    };
+    pin_image(game_client_to_screen as *const ())?;
+    GAME_CLIENT_TO_SCREEN
+        .set(slot.original())
+        .map_err(|_| E_FAIL)?;
+    slot.install(game_client_to_screen)?;
+    crate::compat::log_msg("Game ClientToScreen import installed");
+    Ok(())
+}
+
+unsafe extern "system" fn game_client_to_screen(hwnd: HWND, pt: *mut POINT) -> BOOL {
+    // The bound window's logical origin is already known before the game sets its display mode.
+    if !pt.is_null() && is_scaling_active() && bound_hwnd() == Some(hwnd) {
+        return BOOL(1);
+    }
+    let physical = *GAME_CLIENT_TO_SCREEN
+        .get()
+        .expect("published before replacing the import");
+    // SAFETY: The original import and this callback have the same Win32 ABI.
+    unsafe { hooks::client_to_screen_or(hwnd, pt, physical) }
+}
 
 fn module_image(module: HMODULE) -> Result<Range<usize>> {
     let info = super::module_info(module)?;
@@ -322,8 +363,9 @@ pub fn ensure_installed() -> Result<()> {
     if GAME_IMAGES.get().is_some() {
         return Ok(());
     }
+    let module = super::current_module_handle()?;
     let images = GameImages {
-        executable: module_image(super::current_module_handle()?)?,
+        executable: module_image(module)?,
         poq_graphics: poq_graphics_image(),
     };
     if HOOKS.get().is_none() {
@@ -335,6 +377,9 @@ pub fn ensure_installed() -> Result<()> {
         .get()
         .expect("hooks prepared under install lock")
         .install()?;
+    if let Err(error) = install_game_client_origin(module) {
+        crate::compat::log_msg(&format!("installing game ClientToScreen import: {error}"));
+    }
     let _ = GAME_IMAGES.set(images);
     Ok(())
 }

@@ -64,6 +64,10 @@ jobs:
           cl /nologo /W4 tests\smoke.c user32.lib gdi32.lib /Fe:target\i686-pc-windows-msvc\release\smoke.exe
           if errorlevel 1 exit /b 1
           target\i686-pc-windows-msvc\release\smoke.exe
+          if errorlevel 1 exit /b 1
+          copy target\i686-pc-windows-msvc\release\smoke.exe target\i686-pc-windows-msvc\release\gamemd.exe
+          if errorlevel 1 exit /b 1
+          target\i686-pc-windows-msvc\release\gamemd.exe --client-origin
 
       - name: Upload DLL and PDB artifacts
         uses: actions/upload-artifact@v4

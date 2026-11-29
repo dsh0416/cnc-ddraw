@@ -550,6 +550,35 @@ static int exercise_exports(HMODULE dll) {
     return 0;
 }
 
+static int exercise_client_origin(IDirectDraw *draw) {
+    HWND window = CreateWindowExW(0, L"STATIC", L"Yuri's Revenge client origin", WS_POPUP,
+                                  320, 112, 640, 480, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    const POINT zero = {0, 0};
+    POINT physical = {0, 0};
+    POINT point = {0, 0};
+    REQUIRE(window);
+    REQUIRE(MapWindowPoints(window, NULL, &physical, 1) && physical.x == 320 && physical.y == 112);
+    CHECK(IDirectDraw_SetCooperativeLevel(draw, window, DDSCL_NORMAL));
+    REQUIRE(ClientToScreen(window, &point) && point.x == physical.x && point.y == physical.y);
+
+    // The game can copy from the composite to the primary before SetDisplayMode.
+    CHECK(IDirectDraw_SetCooperativeLevel(draw, window,
+                                         DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN | DDSCL_NOWINDOWCHANGES));
+    point.x = 17;
+    point.y = 29;
+    REQUIRE(ClientToScreen(window, &point) && point.x == 17 && point.y == 29);
+    point = zero;
+    REQUIRE(MapWindowPoints(window, NULL, &point, 1) && point.x == physical.x && point.y == physical.y);
+
+    CHECK(IDirectDraw_SetCooperativeLevel(draw, window, DDSCL_NORMAL));
+    point = zero;
+    REQUIRE(ClientToScreen(window, &point) && point.x == physical.x && point.y == physical.y);
+    REQUIRE(IDirectDraw_Release(draw) == 0);
+    DestroyWindow(window);
+    puts("Yuri's Revenge client origin smoke test passed");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     wchar_t path[MAX_PATH];
     const DWORD len = GetModuleFileNameW(NULL, path, MAX_PATH);
@@ -570,6 +599,11 @@ int main(int argc, char **argv) {
     create = (CreateFn)GetProcAddress(dll, "DirectDrawCreate");
     REQUIRE(create);
     CHECK(create(NULL, &draw, NULL));
+    if (argc == 2 && strcmp(argv[1], "--client-origin") == 0) {
+        const int result = exercise_client_origin(draw);
+        FreeLibrary(dll);
+        return result;
+    }
     if (argc == 2 && strcmp(argv[1], "--present") == 0) {
         window = CreateWindowExW(0, L"STATIC", L"cnc-ddraw wgpu test", WS_OVERLAPPEDWINDOW,
                                  CW_USEDEFAULT, CW_USEDEFAULT, 640, 480, NULL, NULL,

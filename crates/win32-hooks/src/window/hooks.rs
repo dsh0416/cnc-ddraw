@@ -67,6 +67,15 @@ pub(crate) unsafe extern "system" fn GetSystemMetrics(index: i32) -> i32 {
 }
 
 pub(crate) unsafe extern "system" fn ClientToScreen(hwnd: HWND, pt: *mut POINT) -> BOOL {
+    // SAFETY: The original trampoline takes the same Win32 arguments.
+    unsafe { client_to_screen_or(hwnd, pt, original::ClientToScreen) }
+}
+
+pub(crate) unsafe fn client_to_screen_or(
+    hwnd: HWND,
+    pt: *mut POINT,
+    physical: unsafe extern "system" fn(HWND, *mut POINT) -> BOOL,
+) -> BOOL {
     if !pt.is_null() {
         // SAFETY: Caller passed a valid, initialized mutable POINT per Win32 ClientToScreen.
         let point = unsafe { &mut *pt };
@@ -75,7 +84,7 @@ pub(crate) unsafe extern "system" fn ClientToScreen(hwnd: HWND, pt: *mut POINT) 
         }
     }
     // SAFETY: Forwarding unchanged ABI arguments to Win32 ClientToScreen.
-    unsafe { original::ClientToScreen(hwnd, pt) }
+    unsafe { physical(hwnd, pt) }
 }
 
 pub(crate) unsafe extern "system" fn ScreenToClient(hwnd: HWND, pt: *mut POINT) -> BOOL {
