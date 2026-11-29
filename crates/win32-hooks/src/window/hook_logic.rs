@@ -364,12 +364,30 @@ pub(super) fn virtual_device_caps(index: i32) -> Option<i32> {
     None
 }
 
+fn route_child_fullscreen_hotkey(msg: &mut MSG, bound: HWND, toggle_vk: u32) {
+    // The host subclass handles Alt+key, but Windows delivers it to whichever child has
+    // focus. Redirect the queued key before TranslateMessage so its SYSCHAR follows it.
+    if toggle_vk != 0
+        && msg.wParam.0 == toggle_vk as usize
+        && msg.lParam.0 & (1 << 29) != 0
+        && matches!(msg.message, WM_SYSKEYDOWN | WM_SYSKEYUP | WM_SYSCHAR)
+        && is_child(bound, msg.hwnd)
+    {
+        msg.hwnd = bound;
+    }
+}
+
 pub(super) fn rewrite_getmsg(msg: &mut MSG) {
     // Never rewrite `msg.pt` or `msg.lParam` during Win32's modal move/resize loop or for
     // non-client chrome messages; `DefWindowProc`'s SC_MOVE/SC_SIZE loop reads physical screen
     // coordinates from `msg.pt`, and clobbering them makes dragged windows teleport wildly.
     if is_in_size_move() || is_non_client_or_frame_message(msg.message) {
         return;
+    }
+    if is_scaling_active() {
+        if let Some(bound) = bound_hwnd() {
+            route_child_fullscreen_hotkey(msg, bound, config::get().toggle_fullscreen_vk);
+        }
     }
     let Some((bound, w, h, _)) = logical_mode() else {
         return;
@@ -568,8 +586,58 @@ pub(super) fn handle_subclass_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win32::hwnd::{create_window_ex_w, destroy_window};
     use std::ffi::c_void;
-    use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_MOUSEMOVE, WS_POPUP};
+
+    #[test]
+    fn alt_enter_follows_host_with_a_focused_game_child() {
+        let create = |style, parent| {
+            create_window_ex_w(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                style,
+                0,
+                0,
+                50,
+                50,
+                parent,
+                None,
+            )
+            .unwrap()
+        };
+        let host = create(WS_POPUP, None);
+        let child = create(WS_CHILD, Some(host));
+        let dialog = create(WS_POPUP, Some(host));
+        let dialog_child = create(WS_CHILD, Some(dialog));
+        let alt = 1 << 29;
+        let enter = 0x0D;
+        for (target, message, key, flags, expected) in [
+            (child, WM_SYSKEYDOWN, enter, alt, host),
+            (child, WM_SYSKEYDOWN, enter, alt | (1 << 30), host),
+            (child, WM_SYSCHAR, enter, alt, host),
+            (child, WM_SYSKEYUP, enter, alt, host),
+            (child, WM_KEYDOWN, enter, 0, child),
+            (child, WM_SYSKEYDOWN, enter, 0, child),
+            (child, WM_SYSKEYDOWN, 0x09, alt, child),
+            (dialog_child, WM_SYSKEYDOWN, enter, alt, dialog_child),
+        ] {
+            let mut msg = MSG {
+                hwnd: target,
+                message,
+                wParam: WPARAM(key),
+                lParam: LPARAM(flags),
+                ..Default::default()
+            };
+            route_child_fullscreen_hotkey(&mut msg, host, enter as u32);
+            assert_eq!(msg.hwnd, expected);
+            assert_eq!(msg.lParam.0, flags);
+        }
+        destroy_window(dialog);
+        destroy_window(host);
+    }
 
     #[test]
     fn non_client_and_size_move_messages_preserve_screen_coordinates() {

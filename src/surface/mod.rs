@@ -718,21 +718,32 @@ impl Surface {
             return unsupported();
         }
         let source_obj = source.ok()?.cast_object_ref::<Surface>()?;
+        let src_bounds = source_obj.read()?.full_rect();
+        let dst_bounds = self.read()?.full_rect();
         // SAFETY: Caller passes nullable readable source `RECT`.
-        let s = source_obj
-            .read()?
-            .bounds(unsafe { ffi_ptr::opt_copy(src_rect) })?;
+        let mut s = unsafe { ffi_ptr::opt_copy(src_rect) }.unwrap_or(src_bounds);
         let left = i32::try_from(x).map_err(|_| DDERR_INVALIDRECT)?;
         let top = i32::try_from(y).map_err(|_| DDERR_INVALIDRECT)?;
+        if s.left < 0 || s.top < 0 {
+            return Err(DDERR_INVALIDRECT.into());
+        }
+        // Games can pass a physical window's paint rectangle for a smaller logical surface.
+        // Trim both ends of the copy to the same extent so BltFast never stretches pixels.
+        let width =
+            (s.right.min(src_bounds.right).saturating_sub(s.left)).min(dst_bounds.right - left);
+        let height =
+            (s.bottom.min(src_bounds.bottom).saturating_sub(s.top)).min(dst_bounds.bottom - top);
+        if width <= 0 || height <= 0 {
+            return Err(DDERR_INVALIDRECT.into());
+        }
+        s.right = s.left + width;
+        s.bottom = s.top + height;
         let rect = RECT {
             left,
             top,
-            right: left
-                .checked_add(s.right - s.left)
-                .ok_or(DDERR_INVALIDRECT)?,
-            bottom: top.checked_add(s.bottom - s.top).ok_or(DDERR_INVALIDRECT)?,
+            right: left + width,
+            bottom: top + height,
         };
-        self.read()?.bounds(Some(rect))?;
         let src_key = if flags & DDBLTFAST_SRCCOLORKEY != 0 {
             Some(source_obj.read()?.source_key.ok_or(DDERR_NOCOLORKEY)?)
         } else {
@@ -1478,15 +1489,28 @@ impl IDirectDrawSurface_Impl for Surface_Impl {
         let out = unsafe { ffi_ptr::out_slot(out, E_INVALIDARG)? };
         out.write(HDC::default());
         let tid = thread::current().id();
-        {
+        let indexed_secondary = {
             let data = self.data.lock();
             if matches!(data.access, Access::Gdi { owner_tid, .. } if owner_tid == tid) {
                 return Err(DDERR_DCALREADYCREATED.into());
             }
-        }
+            data.format == Format::Indexed && !self.is_primary
+        };
+        // GDI on a palettized back buffer uses the display palette unless the game
+        // attached one to the buffer. Avoid holding both surface locks at once.
+        let primary_palette = if indexed_secondary {
+            self.display
+                .primary_slot()
+                .and_then(|primary| primary.lock().palette.clone())
+        } else {
+            None
+        };
         let mut data = self.data.lock_ready(true)?;
         let entries = if data.format == Format::Indexed {
-            Some(data.palette_entries()?)
+            Some(match primary_palette.as_deref() {
+                Some(palette) if data.palette.is_none() => crate::palette::snapshot(palette)?,
+                _ => data.palette_entries()?,
+            })
         } else {
             None
         };

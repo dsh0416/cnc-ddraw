@@ -13,17 +13,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::win32::current_module_handle;
-use crate::win32::geometry::{client_rect, client_to_screen, is_window};
+use crate::win32::geometry::{client_rect, client_to_screen, is_window, window_rect};
 use crate::win32::hwnd::{
     children, class_name, create_window_ex_w, destroy_window, ex_style, foreground_window,
-    is_iconic, is_visible, kill_timer, owner, prev_siblings, register_overlay_class, set_timer,
-    set_window_pos, SendHwnd,
+    is_iconic, is_visible, kill_timer, owner, prev_siblings, register_overlay_class,
+    set_popup_owner, set_timer, set_window_pos, SendHwnd,
 };
 
 use super::input::{
     is_native_modal_dialog, is_related_dialog_window, is_same_process_window, present_wndproc,
 };
-use super::{bound_hwnd, clear_present_hwnd, host_callbacks, present_hwnd, set_present_hwnd};
+use super::{
+    bound_hwnd, clear_present_hwnd, compute_viewport, host_callbacks, movie, present_hwnd,
+    set_present_hwnd,
+};
 
 const EMBEDDED_VIDEO_TIMER_ID: usize = 1;
 
@@ -166,6 +169,62 @@ pub fn client_screen_rect(hwnd: HWND) -> Result<(i32, i32, u32, u32), String> {
     ))
 }
 
+/// The classic Road Rash movie canvas is 640x480 even for clips played in a smaller inset.
+fn road_rash_movie_rect(host: HWND) -> Option<(i32, i32, u32, u32)> {
+    let (x, y, width, height) = client_screen_rect(host).ok()?;
+    if width == 0 || height == 0 || is_iconic(host) {
+        return None;
+    }
+    let (dx, dy, w, h) = compute_viewport(640, 480, width, height, crate::config::get().maintas);
+    Some((x + dx as i32, y + dy as i32, w, h))
+}
+
+pub(super) fn position_road_rash_movie(host: HWND, movie: HWND) {
+    let above = present_hwnd()
+        .filter(|&window| is_visible(window))
+        .unwrap_or(host);
+    place_movie_above(host, movie, above);
+}
+
+fn place_movie_above(host: HWND, movie: HWND, above: HWND) {
+    let Some((x, y, width, height)) = road_rash_movie_rect(host) else {
+        return;
+    };
+    let Ok(current) = window_rect(movie) else {
+        return;
+    };
+    // The game creates an unowned, topmost popup. An owned, normal-band popup follows
+    // the host when minimized and allows other applications to cover it after Alt+Tab.
+    strip_topmost(movie);
+    if owner(movie).is_none() {
+        set_popup_owner(movie, host);
+    }
+    let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if (x, y) == (current.left, current.top) {
+        flags |= SWP_NOMOVE;
+    }
+    if (width as i32, height as i32) == (current.right - current.left, current.bottom - current.top)
+    {
+        flags |= SWP_NOSIZE;
+    }
+    // Insert just above the presenter without jumping ahead of unrelated windows.
+    let previous = prev_siblings(above).next();
+    if previous == Some(movie) {
+        flags |= SWP_NOZORDER;
+    }
+    if flags.contains(SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER) {
+        return;
+    }
+    let after = previous
+        .filter(|&window| ex_style(window) as u32 & WS_EX_TOPMOST.0 == 0)
+        .unwrap_or(HWND_TOP);
+    if set_window_pos(movie, Some(after), x, y, width as i32, height as i32, flags).is_ok()
+        && !flags.contains(SWP_NOSIZE)
+    {
+        movie::resize_destination(movie, width, height);
+    }
+}
+
 fn embedded_video_visible(hwnd: HWND) -> bool {
     children(hwnd).any(|child| {
         class_name(child).is_some_and(|name| name.starts_with("VLC video main "))
@@ -216,6 +275,10 @@ pub fn keep_present_on_top(owner: HWND, present: HWND) {
     }
     strip_topmost(owner);
     strip_topmost(present);
+    if let Some(movie) = movie::active_window().filter(|&movie| is_visible(movie)) {
+        place_movie_above(owner, movie, present);
+        return;
+    }
     keep_present_in_front(owner, present, foreground_window());
 }
 
@@ -275,19 +338,23 @@ mod tests {
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WM_PAINT, WS_CHILD,
-        WS_DISABLED, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
-        WS_POPUP, WS_VISIBLE,
+        HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_PAINT,
+        WS_CHILD, WS_DISABLED, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
+    use crate::win32::geometry::window_rect;
     use crate::win32::hwnd::test_support::{
         consume_paint, invalidate_window, pump_thread_messages, register_test_class,
     };
     use crate::win32::hwnd::{
-        create_window_ex_w, def_window_proc_w, destroy_window, prev_siblings, set_window_pos,
+        create_window_ex_w, def_window_proc_w, destroy_window, ex_style, owner, prev_siblings,
+        set_window_pos,
     };
 
-    use super::{embedded_video_visible, keep_present_in_front};
+    use super::{
+        embedded_video_visible, keep_present_in_front, place_movie_above, road_rash_movie_rect,
+    };
 
     static PAINT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -445,6 +512,55 @@ mod tests {
         keep_present_in_front(owner, present, popup);
         assert!(is_above(present, popup));
         destroy_window(owner);
+    }
+
+    #[test]
+    fn movie_popup_follows_the_game_viewport_above_the_presenter() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST;
+
+        let create = |title, ex_style, parent| {
+            create_window_ex_w(
+                ex_style,
+                w!("STATIC"),
+                title,
+                WS_POPUP | WS_VISIBLE,
+                80,
+                40,
+                480,
+                270,
+                parent,
+                None,
+            )
+            .unwrap()
+        };
+        let host = create(w!("game"), Default::default(), None);
+        let movie = create(w!("DigitalVideo"), WS_EX_TOPMOST, None);
+        let presenter = create(w!("presenter"), WS_EX_NOACTIVATE, Some(host));
+        place_movie_above(host, movie, presenter);
+        assert_eq!(owner(movie), Some(host));
+        assert_eq!(ex_style(movie) as u32 & WS_EX_TOPMOST.0, 0);
+        set_window_pos(
+            presenter,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        )
+        .unwrap();
+        assert!(prev_siblings(movie).any(|hwnd| hwnd == presenter));
+        set_window_pos(host, None, 100, 70, 400, 300, SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+
+        place_movie_above(host, movie, presenter);
+        assert!(prev_siblings(presenter).any(|hwnd| hwnd == movie));
+        let (x, y, w, h) = road_rash_movie_rect(host).unwrap();
+        let rect = window_rect(movie).unwrap();
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (x, y, x + w as i32, y + h as i32)
+        );
+        destroy_window(host);
     }
 
     #[test]

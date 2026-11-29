@@ -518,7 +518,7 @@ impl SurfaceData {
         self.uniqueness = self.uniqueness.wrapping_add(1);
     }
 
-    fn full_rect(&self) -> RECT {
+    pub(super) fn full_rect(&self) -> RECT {
         RECT {
             left: 0,
             top: 0,

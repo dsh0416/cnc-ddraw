@@ -10,4 +10,4 @@ iced-x86 = { version = "1.20", default-features = false, features = ["std", "dec
 object = { version = "0.40", default-features = false, features = ["read_core", "pe", "unaligned"] }
 parking_lot = { workspace = true }
 retour = "=0.4.0-alpha.4"
-windows = { workspace = true }
+windows = { workspace = true, features = ["Win32_Globalization", "Win32_Media_Multimedia"] }

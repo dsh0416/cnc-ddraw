@@ -23,6 +23,7 @@ use crate::win32::{device_caps, original, system_dpi, system_metrics, AtomicHwnd
 
 use super::dialog_template::FontPatch;
 use super::hook_logic::{self, SubclassAction};
+pub(crate) use super::movie::mciSendCommandA;
 use super::{bound_hwnd, FLUSH_TIMER_ID};
 
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);

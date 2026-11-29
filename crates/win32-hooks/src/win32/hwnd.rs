@@ -11,9 +11,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetParent, GetWindow, GetWindowLongW,
     GetWindowPlacement, GetWindowThreadProcessId, IsChild, IsIconic, IsWindowUnicode,
     IsWindowVisible, KillTimer, PostMessageA, PostMessageW, RegisterClassW, SetTimer,
-    SetWindowLongW, SetWindowPlacement, GWL_EXSTYLE, GWL_STYLE, GW_CHILD, GW_HWNDNEXT, GW_HWNDPREV,
-    GW_OWNER, SET_WINDOW_POS_FLAGS, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX,
-    WINDOW_STYLE, WNDCLASSW,
+    SetWindowLongPtrW, SetWindowLongW, SetWindowPlacement, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE,
+    GW_CHILD, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, SET_WINDOW_POS_FLAGS, WINDOWPLACEMENT,
+    WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WNDCLASSW,
 };
 
 use super::original;
@@ -132,6 +132,13 @@ pub(crate) fn owner(hwnd: HWND) -> Option<HWND> {
     unsafe { GetWindow(hwnd, GW_OWNER) }
         .ok()
         .filter(|h| !h.is_invalid())
+}
+
+pub(crate) fn set_popup_owner(popup: HWND, owner: HWND) {
+    // SAFETY: For a top-level popup GWLP_HWNDPARENT sets its owner. Both arguments are HWNDs.
+    unsafe {
+        SetWindowLongPtrW(popup, GWLP_HWNDPARENT, owner.0 as _);
+    }
 }
 
 pub(crate) fn parent(hwnd: HWND) -> Option<HWND> {

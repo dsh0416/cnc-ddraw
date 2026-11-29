@@ -24,11 +24,15 @@ const DLL_PROCESS_ATTACH: u32 = 1;
 const DLL_THREAD_ATTACH: u32 = 2;
 
 #[unsafe(no_mangle)]
-pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> BOOL {
+pub extern "system" fn DllMain(_module: HINSTANCE, reason: u32, reserved: *mut c_void) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
         // Must run before WinMain creates any HWND so host and overlay share one DPI space.
         window::enable_dpi_awareness();
         draw::register_host_callbacks();
+        if !reserved.is_null() {
+            // Road Rash loads its menu strings before its first DirectDraw call.
+            let _ = crate::win32::original::prepare_road_rash_text();
+        }
     } else if reason == DLL_THREAD_ATTACH {
         compat::on_thread_attach();
     }

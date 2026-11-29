@@ -81,6 +81,7 @@ static int exercise(IDirectDraw *draw, unsigned depth) {
         PALETTEENTRY readback[256] = {{0}};
         DWORD reported_caps = 0;
         colors[color].peRed = 200;
+        colors[255] = (PALETTEENTRY){255, 255, 255, 0};
         // Road Rash passes the original binary value of DDPCAPS_INITIALIZE.
         CHECK(IDirectDraw_CreatePalette(draw, palette_caps | 0x08, colors, &legacy_palette, NULL));
         CHECK(IDirectDrawPalette_GetCaps(legacy_palette, &reported_caps));
@@ -96,7 +97,18 @@ static int exercise(IDirectDraw *draw, unsigned depth) {
     fx.dwFillColor = color;
     CHECK(IDirectDrawSurface_Blt(back, NULL, NULL, NULL, DDBLT_COLORFILL, &fx));
     lock.dwSize = sizeof(lock);
-    if (depth == 16) {
+    if (depth == 8) {
+        HDC dc = NULL;
+        RECT text = {9, 9, 60, 40};
+        CHECK(IDirectDrawSurface_GetDC(back, &dc));
+        REQUIRE(SetBkMode(dc, TRANSPARENT));
+        REQUIRE(SetTextColor(dc, RGB(0, 0, 0)) != CLR_INVALID);
+        REQUIRE(DrawTextA(dc, "15", 2, &text, DT_SINGLELINE));
+        OffsetRect(&text, -1, -1);
+        REQUIRE(SetTextColor(dc, RGB(255, 255, 255)) != CLR_INVALID);
+        REQUIRE(DrawTextA(dc, "15", 2, &text, DT_SINGLELINE));
+        CHECK(IDirectDrawSurface_ReleaseDC(back, dc));
+    } else if (depth == 16) {
         HDC dc = NULL;
         CHECK(IDirectDrawSurface_GetDC(back, &dc));
         REQUIRE(GetPixel(dc, 0, 0) == RGB(255, 0, 0));
@@ -108,7 +120,15 @@ static int exercise(IDirectDraw *draw, unsigned depth) {
     CHECK(IDirectDrawSurface_Lock(back, NULL, &lock, 0, NULL));
     REQUIRE(lock.lPitch >= (LONG)(width * bytes));
     REQUIRE(lock.ddpfPixelFormat.dwRGBBitCount == depth);
-    if (depth == 16) {
+    if (depth == 8) {
+        // An RGB foreground drawn by GDI must reach the indexed back buffer.
+        unsigned y;
+        BOOL white = FALSE;
+        for (y = 8; y < 40 && !white; ++y) {
+            white = memchr((BYTE *)lock.lpSurface + y * lock.lPitch + 8, 255, 52) != NULL;
+        }
+        REQUIRE(white);
+    } else if (depth == 16) {
         WORD value;
         memcpy(&value, (BYTE *)lock.lpSurface + lock.lPitch + 2, sizeof(value));
         REQUIRE(value == 0x001f);
@@ -125,12 +145,42 @@ static int exercise(IDirectDraw *draw, unsigned depth) {
     REQUIRE(((BYTE *)lock.lpSurface)[0] == 0xff);
     REQUIRE(memcmp((BYTE *)lock.lpSurface + lock.lPitch, &color, bytes) == 0);
     CHECK(IDirectDrawSurface_Unlock(front, lock.lpSurface));
+    // Road Rash uses BeginPaint's physical dirty rectangle for a logical surface.
+    // Both source and destination can overrun. Clipping must keep the copy 1:1.
+    {
+        RECT paint = {0, 0, 3840, 2160};
+        const DWORD marker = 42;
+        CHECK(IDirectDrawSurface_Lock(front, NULL, &lock, 0, NULL));
+        memcpy((BYTE *)lock.lpSurface + bytes, &marker, bytes);
+        CHECK(IDirectDrawSurface_Unlock(front, lock.lpSurface));
+        CHECK(IDirectDrawSurface_BltFast(back, width - 2, height - 2, front, &paint, DDBLTFAST_WAIT));
+        CHECK(IDirectDrawSurface_Lock(back, NULL, &lock, 0, NULL));
+        BYTE *row = (BYTE *)lock.lpSurface + (height - 2) * lock.lPitch + (width - 2) * bytes;
+        REQUIRE(row[0] == 0xff);
+        REQUIRE(memcmp(row + bytes, &marker, bytes) == 0);
+        REQUIRE(memcmp(row + lock.lPitch, &color, bytes) == 0);
+        CHECK(IDirectDrawSurface_Unlock(back, lock.lpSurface));
+    }
     if (palette) {
         PALETTEENTRY readback;
+        RGBQUAD entry;
+        HDC dc = NULL;
+        IDirectDrawPalette *back_palette = NULL;
         colors[color].peBlue = 128;
         CHECK(IDirectDrawPalette_SetEntries(palette, 0, color, 1, colors + color));
         CHECK(IDirectDrawPalette_GetEntries(palette, 0, color, 1, &readback));
         REQUIRE(readback.peBlue == 128);
+        CHECK(IDirectDrawSurface_GetDC(back, &dc));
+        REQUIRE(GetDIBColorTable(dc, color, 1, &entry) == 1 && entry.rgbBlue == 128);
+        CHECK(IDirectDrawSurface_ReleaseDC(back, dc));
+        colors[color].peBlue = 64;
+        CHECK(IDirectDraw_CreatePalette(draw, DDPCAPS_8BIT | DDPCAPS_ALLOW256, colors, &back_palette, NULL));
+        CHECK(IDirectDrawSurface_SetPalette(back, back_palette));
+        IDirectDrawPalette_Release(back_palette);
+        CHECK(IDirectDrawSurface_GetDC(back, &dc));
+        REQUIRE(GetDIBColorTable(dc, color, 1, &entry) == 1 && entry.rgbBlue == 64);
+        CHECK(IDirectDrawSurface_ReleaseDC(back, dc));
+        CHECK(IDirectDrawSurface_SetPalette(back, NULL));
         IDirectDrawPalette_Release(palette);
     }
     // Move the first row down using an overlapping self-blit.

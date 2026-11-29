@@ -9,6 +9,8 @@ mod hook_logic;
 pub mod hooks;
 pub mod host;
 pub mod input;
+#[allow(unsafe_code)]
+pub(crate) mod movie;
 pub mod overlay;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -195,6 +197,7 @@ pub fn unbind_window(bind_id: usize) {
     IN_SIZE_MOVE.store(false, Ordering::Relaxed);
     BOUND_HWND.store(None);
     BOUND_THREAD.store(0, Ordering::Relaxed);
+    movie::clear();
     hooks::uninstall_getmsg_hook();
     hooks::uninstall_subclass();
 }

@@ -21,6 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{DLGPROC, DLGTEMPLATE};
 use super::hotpatch::HotpatchSite;
 use crate::window::{bound_hwnd, hooks};
 
+mod road_rash_text;
+pub use road_rash_text::prepare_road_rash_text;
+
 struct GameImages {
     executable: Range<usize>,
     poq_graphics: Option<Range<usize>>,
@@ -75,7 +78,7 @@ fn flush_code() -> Result<()> {
 }
 
 struct Prepared<F: Function> {
-    module: Owned<HMODULE>,
+    module: Option<Owned<HMODULE>>,
     site: HotpatchSite,
     physical: GenericDetour<F>,
     padding: GenericDetour<F>,
@@ -120,6 +123,17 @@ impl<F: Function> Prepared<F> {
             )?;
             Owned::new(owner)
         };
+        // SAFETY: The owned reference keeps this export live and the caller supplied its ABI.
+        unsafe { Self::from_export(target, Some(owner), dispatch, regions) }
+    }
+
+    /// The caller must keep the export loaded when no module reference is supplied.
+    unsafe fn from_export(
+        target: *const (),
+        owner: Option<Owned<HMODULE>>,
+        dispatch: F,
+        regions: &mut Vec<Range<usize>>,
+    ) -> Result<Option<Self>> {
         // SAFETY: This is a live SDK export. Inspect checks the hotpatch layout
         // and readable span for retour's decoder before either detour is constructed.
         let Some(site) = (unsafe { HotpatchSite::inspect(target as usize)? }) else {
@@ -187,11 +201,7 @@ fn publish_sites(sites: &[(&str, Option<&HotpatchSite>, usize)]) -> Result<()> {
             return Err(Error::new(error.code(), format!("{name}: {error}")));
         }
     }
-    crate::compat::log_msg(&format!(
-        "Win32 hooks installed: {}/{}",
-        supported().count(),
-        sites.len()
-    ));
+    crate::compat::log_msg(&format!("Win32 hooks installed: {}", supported().count()));
     Ok(())
 }
 
@@ -241,18 +251,23 @@ macro_rules! win32_hooks {
             fn prepare() -> Result<Self> {
                 let mut regions = Vec::new();
                 $(
-                    // SAFETY: The SDK declarations above define the ABI of these named Win32 exports.
-                    let $api = unsafe {
-                        Prepared::new(
-                            windows::core::w!($dll),
-                            PCSTR(concat!(stringify!($api), "\0").as_ptr()),
-                            $api::dispatch as $api::Proc,
-                            &mut regions,
-                        )
-                    }.map_err(|e| Error::new(e.code(), format!("{}: {e}", stringify!($api))))?;
-                    if $api.is_none() {
-                        crate::compat::log_msg(concat!(stringify!($api), ": no compatible Win32 hotpatch site; passing through"));
-                    }
+                    let $api = if stringify!($api) != "mciSendCommandA" || crate::window::movie::is_classic_road_rash() {
+                        // SAFETY: The SDK declarations above define the ABI of these named Win32 exports.
+                        let hook = unsafe {
+                            Prepared::new(
+                                windows::core::w!($dll),
+                                PCSTR(concat!(stringify!($api), "\0").as_ptr()),
+                                $api::dispatch as $api::Proc,
+                                &mut regions,
+                            )
+                        }.map_err(|e| Error::new(e.code(), format!("{}: {e}", stringify!($api))))?;
+                        if hook.is_none() {
+                            crate::compat::log_msg(concat!(stringify!($api), ": no compatible Win32 hotpatch site; passing through"));
+                        }
+                        hook
+                    } else {
+                        None
+                    };
                 )+
                 // A modal call or another thread can outlive a binding and even FreeLibrary.
                 if !regions.is_empty() {
@@ -277,6 +292,7 @@ macro_rules! win32_hooks {
 }
 
 win32_hooks! {
+    "winmm" mciSendCommandA(device: u32, msg: u32, flags: usize, params: usize) -> u32;
     "user32" GetClientRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
     "user32" GetWindowRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
     "user32" GetSystemMetrics(index: i32) -> i32;
