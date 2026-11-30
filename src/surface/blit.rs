@@ -6,6 +6,14 @@ use crate::simd_blit::{self, KeyRange};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::{DirectDraw::DDCOLORKEY, Gdi::PALETTEENTRY};
 
+mod convert;
+mod indexed;
+mod keys;
+mod true_color;
+
+#[cfg(test)]
+mod conversion_tests;
+
 fn pixel_in_key(pixel: &[u8], range: DDCOLORKEY) -> bool {
     let mut word = [0u8; 4];
     word[..pixel.len()].copy_from_slice(pixel);
@@ -23,9 +31,11 @@ pub(super) fn blit(
     src: RECT,
     opts: BltOptions,
 ) {
+    if dst.format != src_format {
+        convert::blit(dst, dest, source, pitch, src_format, src_palette, src, opts);
+        return;
+    }
     let dst_bytes = dst.format.bytes();
-    let src_bytes = src_format.bytes();
-    let same_format = dst.format == src_format;
     let (dw, dh) = (
         (dest.right - dest.left) as usize,
         (dest.bottom - dest.top) as usize,
@@ -34,7 +44,7 @@ pub(super) fn blit(
         (src.right - src.left) as usize,
         (src.bottom - src.top) as usize,
     );
-    if same_format && dw == sw && !opts.mirror_lr {
+    if dw == sw && !opts.mirror_lr {
         let sk = opts.src_key.map(|k| KeyRange {
             lo: k.dwColorSpaceLowValue,
             hi: k.dwColorSpaceHighValue,
@@ -65,7 +75,7 @@ pub(super) fn blit(
         return;
     }
     // Fast 16.16 fixed-point DDA stretch blit for same-format non-keyed copies, with row reuse.
-    if same_format && opts.src_key.is_none() && opts.dst_key.is_none() && !opts.mirror_lr {
+    if opts.src_key.is_none() && opts.dst_key.is_none() && !opts.mirror_lr {
         let dst_pitch = dst.storage.pitch;
         let dst_pixels = dst.pixel_slice_mut();
         let x_step = ((sw as u64) << 16) / (dw as u64);
@@ -97,8 +107,8 @@ pub(super) fn blit(
                 continue;
             }
             prev_sy = sy;
-            let src_start = sy * pitch + src.left as usize * src_bytes;
-            let s_row = &source[src_start..src_start + sw * src_bytes];
+            let src_start = sy * pitch + src.left as usize * dst_bytes;
+            let s_row = &source[src_start..src_start + sw * dst_bytes];
             let d_row = &mut dst_pixels[dst_start..dst_start + row_bytes];
             match dst_bytes {
                 1 => stretch_row(s_row, d_row, x_step),
@@ -117,9 +127,6 @@ pub(super) fn blit(
         return;
     }
 
-    let default_pal = [PALETTEENTRY::default(); 256];
-    let pal = src_palette.unwrap_or(&default_pal);
-    let dst_format = dst.format;
     let dst_pitch = dst.storage.pitch;
     let dst_pixels = dst.pixel_slice_mut();
     let x_step = ((sw as u64) << 16) / (dw as u64);
@@ -142,8 +149,8 @@ pub(super) fn blit(
         } else {
             src.top as usize + src_y_rel
         };
-        let start = sy * pitch + src.left as usize * src_bytes;
-        let row = &source[start..start + sw * src_bytes];
+        let start = sy * pitch + src.left as usize * dst_bytes;
+        let row = &source[start..start + sw * dst_bytes];
         let d_start = (dest.top as usize + y) * dst_pitch + dest.left as usize * dst_bytes;
         let out = &mut dst_pixels[d_start..d_start + dw * dst_bytes];
         let mut x_acc = 0u64;
@@ -151,11 +158,11 @@ pub(super) fn blit(
             let src_x_rel = (x_acc >> 16) as usize;
             x_acc += x_step;
             let sx = if opts.mirror_lr {
-                (sw - 1 - src_x_rel) * src_bytes
+                (sw - 1 - src_x_rel) * dst_bytes
             } else {
-                src_x_rel * src_bytes
+                src_x_rel * dst_bytes
             };
-            let pixel = &row[sx..sx + src_bytes];
+            let pixel = &row[sx..sx + dst_bytes];
             if let Some(range) = opts.src_key {
                 if pixel_in_key(pixel, range) {
                     continue;
@@ -166,12 +173,7 @@ pub(super) fn blit(
                     continue;
                 }
             }
-            if same_format {
-                target.copy_from_slice(pixel);
-            } else {
-                let rgb = src_format.decode_rgb(pixel, pal);
-                dst_format.encode_rgb(rgb, target);
-            }
+            target.copy_from_slice(pixel);
         }
     }
 }
