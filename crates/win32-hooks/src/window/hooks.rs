@@ -51,6 +51,15 @@ pub(crate) unsafe extern "system" fn GetClientRect(hwnd: HWND, rect: *mut RECT) 
 }
 
 pub(crate) unsafe extern "system" fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> BOOL {
+    // SAFETY: The original trampoline takes the same Win32 arguments.
+    unsafe { get_window_rect_or(hwnd, rect, original::GetWindowRect) }
+}
+
+pub(crate) unsafe fn get_window_rect_or(
+    hwnd: HWND,
+    rect: *mut RECT,
+    physical: unsafe extern "system" fn(HWND, *mut RECT) -> BOOL,
+) -> BOOL {
     if !rect.is_null() {
         if let Some(value) = hook_logic::virtual_window_rect(hwnd, true) {
             // SAFETY: Caller passed a non-null writable RECT pointer per Win32 GetWindowRect.
@@ -59,7 +68,7 @@ pub(crate) unsafe extern "system" fn GetWindowRect(hwnd: HWND, rect: *mut RECT) 
         }
     }
     // SAFETY: Forwarding unchanged ABI arguments to Win32 GetWindowRect.
-    unsafe { original::GetWindowRect(hwnd, rect) }
+    unsafe { physical(hwnd, rect) }
 }
 
 pub(crate) unsafe extern "system" fn GetSystemMetrics(index: i32) -> i32 {

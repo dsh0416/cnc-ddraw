@@ -29,6 +29,7 @@ typedef FARPROC (WINAPI *DdGetProcAddressFn)(HMODULE, LPCSTR);
 typedef HRESULT (WINAPI *DllGetClassObjectFn)(REFCLSID, REFIID, void **);
 typedef HRESULT (WINAPI *DllCanUnloadNowFn)(void);
 typedef BOOL (WINAPI *GetClientRectFn)(HWND, LPRECT);
+typedef BOOL (WINAPI *GetWindowRectFn)(HWND, LPRECT);
 
 static HRESULT WINAPI count_modes_cb(DDSURFACEDESC2 *desc, void *ctx) {
     unsigned *count = (unsigned *)ctx;
@@ -553,10 +554,18 @@ static int exercise_exports(HMODULE dll) {
 static int exercise_client_origin(IDirectDraw *draw) {
     HWND window = CreateWindowExW(0, L"STATIC", L"Yuri's Revenge client origin", WS_POPUP,
                                   320, 112, 640, 480, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    HWND menu;
+    const RECT logical_menu = {32, 48, 232, 148};
+    const RECT physical_menu = {352, 160, 552, 260};
+    const GetWindowRectFn initial_get_window_rect = GetWindowRect;
     const POINT zero = {0, 0};
     POINT physical = {0, 0};
     POINT point = {0, 0};
+    RECT menu_rect;
     REQUIRE(window);
+    menu = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD, 32, 48, 200, 100, window, NULL,
+                           GetModuleHandleW(NULL), NULL);
+    REQUIRE(menu);
     REQUIRE(MapWindowPoints(window, NULL, &physical, 1) && physical.x == 320 && physical.y == 112);
     CHECK(IDirectDraw_SetCooperativeLevel(draw, window, DDSCL_NORMAL));
     REQUIRE(ClientToScreen(window, &point) && point.x == physical.x && point.y == physical.y);
@@ -570,9 +579,15 @@ static int exercise_client_origin(IDirectDraw *draw) {
     point = zero;
     REQUIRE(MapWindowPoints(window, NULL, &point, 1) && point.x == physical.x && point.y == physical.y);
 
+    // The direct GetWindowRect import must work independently of the USER32 hotpatch.
+    REQUIRE(GetWindowRect != initial_get_window_rect);
+    CHECK(IDirectDraw_SetDisplayMode(draw, 640, 480, 16));
+    REQUIRE(GetWindowRect(menu, &menu_rect) && EqualRect(&menu_rect, &logical_menu));
+
     CHECK(IDirectDraw_SetCooperativeLevel(draw, window, DDSCL_NORMAL));
     point = zero;
     REQUIRE(ClientToScreen(window, &point) && point.x == physical.x && point.y == physical.y);
+    REQUIRE(GetWindowRect(menu, &menu_rect) && EqualRect(&menu_rect, &physical_menu));
     REQUIRE(IDirectDraw_Release(draw) == 0);
     DestroyWindow(window);
     puts("Yuri's Revenge client origin smoke test passed");

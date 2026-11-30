@@ -1,5 +1,6 @@
 //! Win32 calls made by the game can see virtual coordinates. Calls originating in other
 //! modules, including our renderer, and explicit original calls use the physical APIs.
+use std::ffi::CStr;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -21,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{DLGPROC, DLGTEMPLATE};
 use super::hotpatch::HotpatchSite;
 use crate::window::{bound_hwnd, hooks, is_scaling_active};
 
-mod client_origin_import;
+mod geometry_import;
 mod road_rash_text;
 pub use road_rash_text::prepare_road_rash_text;
 
@@ -44,8 +45,9 @@ impl GameImages {
 static GAME_IMAGES: OnceLock<GameImages> = OnceLock::new();
 static INSTALL: Mutex<()> = Mutex::new(());
 static GAME_CLIENT_TO_SCREEN: OnceLock<ClientToScreen::Proc> = OnceLock::new();
+static GAME_GET_WINDOW_RECT: OnceLock<GetWindowRect::Proc> = OnceLock::new();
 
-fn install_game_client_origin(module: HMODULE) -> Result<()> {
+fn install_game_geometry_imports(module: HMODULE) {
     let exe = std::env::current_exe().ok();
     let name = exe.as_deref().and_then(std::path::Path::file_name);
     if !name.is_some_and(|name| {
@@ -53,23 +55,55 @@ fn install_game_client_origin(module: HMODULE) -> Result<()> {
             .iter()
             .any(|exe| name.eq_ignore_ascii_case(exe))
     }) {
-        return Ok(());
+        return;
     }
 
-    // Yuri's Revenge (including Mental Omega) adds ClientToScreen's result to
-    // coordinates in its locked primary surface. Route that executable import
-    // even when the USER32 export cannot be hotpatched or is reached via a shim.
-    let Some(slot) = client_origin_import::find(module)? else {
-        crate::compat::log_msg("Game ClientToScreen import not found");
-        return Ok(());
+    // The game subtracts the client origin from window rectangles when painting
+    // menus into the primary surface. Both imports must use the same coordinates
+    // even when a USER32 export cannot be hotpatched or is reached via a shim.
+    // SAFETY: Each callback and saved function slot use the ABI of the named import.
+    unsafe {
+        install_game_geometry_import(
+            module,
+            c"ClientToScreen",
+            &GAME_CLIENT_TO_SCREEN,
+            game_client_to_screen as ClientToScreen::Proc,
+        );
+        install_game_geometry_import(
+            module,
+            c"GetWindowRect",
+            &GAME_GET_WINDOW_RECT,
+            game_get_window_rect as GetWindowRect::Proc,
+        );
+    }
+}
+
+/// The name must identify an import with the ABI of the supplied callback.
+unsafe fn install_game_geometry_import<F: Function>(
+    module: HMODULE,
+    name: &CStr,
+    original: &OnceLock<F>,
+    callback: F,
+) {
+    let result = (|| -> Result<bool> {
+        let Some(slot) = geometry_import::find(module, name)? else {
+            return Ok(false);
+        };
+        pin_image(callback.to_ptr())?;
+        // SAFETY: The validated import's ABI matches the caller-supplied function type.
+        let physical = unsafe { F::from_ptr(slot.original()) };
+        original.set(physical).map_err(|_| E_FAIL)?;
+        // SAFETY: The replacement matches this import and its module has been pinned.
+        unsafe { slot.install(callback.to_ptr())? };
+        Ok(true)
+    })();
+    let name = name.to_string_lossy();
+    let message = match result {
+        Ok(true) => format!("Game {name} import installed"),
+        Ok(false) => format!("Game {name} import not found"),
+        Err(error) => format!("installing game {name} import: {error}"),
     };
-    pin_image(game_client_to_screen as *const ())?;
-    GAME_CLIENT_TO_SCREEN
-        .set(slot.original())
-        .map_err(|_| E_FAIL)?;
-    slot.install(game_client_to_screen)?;
-    crate::compat::log_msg("Game ClientToScreen import installed");
-    Ok(())
+    crate::compat::log_msg(&message);
 }
 
 unsafe extern "system" fn game_client_to_screen(hwnd: HWND, pt: *mut POINT) -> BOOL {
@@ -82,6 +116,14 @@ unsafe extern "system" fn game_client_to_screen(hwnd: HWND, pt: *mut POINT) -> B
         .expect("published before replacing the import");
     // SAFETY: The original import and this callback have the same Win32 ABI.
     unsafe { hooks::client_to_screen_or(hwnd, pt, physical) }
+}
+
+unsafe extern "system" fn game_get_window_rect(hwnd: HWND, rect: *mut RECT) -> BOOL {
+    let physical = *GAME_GET_WINDOW_RECT
+        .get()
+        .expect("published before replacing the import");
+    // SAFETY: The original import and this callback have the same Win32 ABI.
+    unsafe { hooks::get_window_rect_or(hwnd, rect, physical) }
 }
 
 fn module_image(module: HMODULE) -> Result<Range<usize>> {
@@ -377,9 +419,7 @@ pub fn ensure_installed() -> Result<()> {
         .get()
         .expect("hooks prepared under install lock")
         .install()?;
-    if let Err(error) = install_game_client_origin(module) {
-        crate::compat::log_msg(&format!("installing game ClientToScreen import: {error}"));
-    }
+    install_game_geometry_imports(module);
     let _ = GAME_IMAGES.set(images);
     Ok(())
 }

@@ -1,5 +1,6 @@
-//! Finds and redirects the game executable's USER32!ClientToScreen import.
+//! Finds and redirects named USER32 imports in the game executable.
 
+use std::ffi::CStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use object::pe::{ImageImportDescriptor, ImageThunkData32, IMAGE_DIRECTORY_ENTRY_IMPORT};
@@ -17,22 +18,20 @@ use windows::Win32::System::ProcessStatus::MODULEINFO;
 use crate::win32::hotpatch_image::{image_directory, read_image};
 use crate::win32::{current_module_handle, module_info};
 
-use super::ClientToScreen::Proc;
-
 pub(super) struct Slot {
     address: usize,
-    original: Proc,
+    original: usize,
 }
 
-pub(super) fn find(module: HMODULE) -> Result<Option<Slot>> {
+pub(super) fn find(module: HMODULE, name: &CStr) -> Result<Option<Slot>> {
     if module != current_module_handle()? {
         return Err(E_INVALIDARG.into());
     }
     let info = module_info(module)?;
-    Ok(find_slot(&info))
+    Ok(find_slot(&info, name.to_bytes_with_nul()))
 }
 
-fn find_slot(info: &MODULEINFO) -> Option<Slot> {
+fn find_slot(info: &MODULEINFO, name: &[u8]) -> Option<Slot> {
     let imports = image_directory(info, IMAGE_DIRECTORY_ENTRY_IMPORT)?;
     let bytes = read_image(
         info,
@@ -56,7 +55,6 @@ fn find_slot(info: &MODULEINFO) -> Option<Slot> {
         return None;
     }
     let thunk_size = size_of::<ImageThunkData32>();
-    let name = b"ClientToScreen\0";
     let mut offset = 0u32;
     loop {
         let lookup_bytes = read_image(info, lookup_rva.checked_add(offset)?, thunk_size)?;
@@ -76,8 +74,6 @@ fn find_slot(info: &MODULEINFO) -> Option<Slot> {
             if original == 0 || !address.is_multiple_of(align_of::<AtomicUsize>()) {
                 return None;
             }
-            // SAFETY: The loader resolved this named import with the USER32!ClientToScreen ABI.
-            let original = unsafe { std::mem::transmute::<usize, Proc>(original) };
             return Some(Slot { address, original });
         }
         offset = offset.checked_add(thunk_size as u32)?;
@@ -85,11 +81,12 @@ fn find_slot(info: &MODULEINFO) -> Option<Slot> {
 }
 
 impl Slot {
-    pub(super) fn original(&self) -> Proc {
-        self.original
+    pub(super) fn original(&self) -> *const () {
+        self.original as *const ()
     }
 
-    pub(super) fn install(self, replacement: Proc) -> Result<()> {
+    /// The replacement must match the slot's ABI and remain loaded for the process lifetime.
+    pub(super) unsafe fn install(self, replacement: *const ()) -> Result<()> {
         let slot = self.address as *mut usize;
         let len = size_of::<usize>();
         let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -105,26 +102,21 @@ impl Slot {
             || info.State != MEM_COMMIT
             || info.Type != MEM_IMAGE
         {
-            return Err(Error::new(E_FAIL, "ClientToScreen import no longer mapped"));
+            return Err(Error::new(E_FAIL, "Import no longer mapped"));
         }
         let writable = match info.Protect {
             PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY => PAGE_READWRITE,
             PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => {
                 PAGE_EXECUTE_READWRITE
             }
-            _ => {
-                return Err(Error::new(
-                    E_FAIL,
-                    "ClientToScreen import has invalid protection",
-                ))
-            }
+            _ => return Err(Error::new(E_FAIL, "Import has invalid protection")),
         };
         let mut previous = PAGE_PROTECTION_FLAGS::default();
         // SAFETY: The validated, aligned slot lies in a single page of the permanent main image.
         unsafe { VirtualProtect(slot.cast(), len, writable, &mut previous)? };
         // SAFETY: The pointer-sized slot is aligned and writable until its protection is restored.
         let swapped = unsafe { AtomicUsize::from_ptr(slot) }.compare_exchange(
-            self.original as usize,
+            self.original,
             replacement as usize,
             Ordering::SeqCst,
             Ordering::SeqCst,
@@ -134,6 +126,6 @@ impl Slot {
         unsafe { VirtualProtect(slot.cast(), len, previous, &mut discarded)? };
         swapped
             .map(|_| ())
-            .map_err(|_| Error::new(E_FAIL, "ClientToScreen import changed before installation"))
+            .map_err(|_| Error::new(E_FAIL, "Import changed before installation"))
     }
 }
