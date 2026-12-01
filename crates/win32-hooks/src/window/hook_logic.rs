@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config;
 use crate::win32::geometry::{
     client_to_screen, clip_cursor, cursor_pos, get_capture, map_rect, screen_to_client,
-    set_cursor_pos, window_from_point, window_rect,
+    set_cursor_pos, window_rect,
 };
 use crate::win32::hwnd::{
     bring_window_to_top, desktop_window, enum_thread_windows, foreground_window, is_child,
@@ -184,31 +184,32 @@ pub(super) fn virtual_screen_to_client(hwnd: HWND, pt: &mut POINT) -> Option<boo
     None
 }
 
-pub(super) fn virtual_cursor_pos() -> Option<POINT> {
-    let mut raw = cursor_pos().ok()?;
-    if let Some((bound, w, h, _)) = logical_mode() {
-        if screen_to_client(bound, &mut raw) {
-            let (lx, ly) = client_to_logical(bound, raw.x, raw.y, w, h);
-            raw = POINT { x: lx, y: ly };
-        }
+fn map_screen_point_to_logical(bound: HWND, mut raw: POINT, w: u32, h: u32) -> POINT {
+    if screen_to_client(bound, &mut raw) {
+        let (lx, ly) = client_to_logical(bound, raw.x, raw.y, w, h);
+        raw = POINT { x: lx, y: ly };
     }
-    Some(raw)
+    raw
 }
 
-pub(super) fn set_virtual_cursor_pos(x: i32, y: i32) -> bool {
-    if let Some((bound, w, h, _)) = logical_mode() {
-        // Never yank the user's cursor while another application is foreground or while
-        // the user is dragging/resizing the game window.
-        if !is_game_foreground(bound) || is_in_size_move() {
-            return true;
-        }
-        let (cx, cy) = logical_to_client(bound, x, y, w, h);
-        let mut pt = POINT { x: cx, y: cy };
-        if client_to_screen(bound, &mut pt) {
-            return set_cursor_pos(pt.x, pt.y);
-        }
+pub(super) fn virtual_cursor_pos() -> Option<Option<POINT>> {
+    let (bound, w, h, _) = logical_mode()?;
+    let Ok(raw) = cursor_pos() else {
+        return Some(None);
+    };
+    Some(Some(map_screen_point_to_logical(bound, raw, w, h)))
+}
+
+pub(super) fn set_virtual_cursor_pos(x: i32, y: i32) -> Option<bool> {
+    let (bound, w, h, _) = logical_mode()?;
+    // Never yank the user's cursor while another application is foreground or while
+    // the user is dragging/resizing the game window.
+    if !is_game_foreground(bound) || is_in_size_move() {
+        return Some(true);
     }
-    set_cursor_pos(x, y)
+    let (cx, cy) = logical_to_client(bound, x, y, w, h);
+    let mut pt = POINT { x: cx, y: cy };
+    client_to_screen(bound, &mut pt).then(|| set_cursor_pos(pt.x, pt.y))
 }
 
 pub(super) fn clip_virtual_cursor(rect: Option<&RECT>) -> bool {
@@ -249,11 +250,9 @@ pub(super) fn virtual_clip_cursor() -> Option<RECT> {
     })
 }
 
-pub(super) fn virtual_window_from_point(point: POINT) -> HWND {
-    if let Some((bound, _, _, _)) = logical_mode() {
-        return hit_test_logical_child(bound, point.x, point.y).unwrap_or(bound);
-    }
-    window_from_point(point)
+pub(super) fn virtual_window_from_point(point: POINT) -> Option<HWND> {
+    let (bound, _, _, _) = logical_mode()?;
+    Some(hit_test_logical_child(bound, point.x, point.y).unwrap_or(bound))
 }
 
 pub(super) fn handle_set_window_pos(
@@ -664,5 +663,47 @@ mod tests {
         set_in_size_move(false);
         assert_eq!(drag_msg.pt, POINT { x: 2100, y: 640 });
         assert_eq!(drag_msg.lParam, LPARAM((640 << 16) | 2100));
+    }
+
+    #[test]
+    fn screen_cursor_maps_to_logical_coordinates_at_nonzero_origin() {
+        let host = create_window_ex_w(
+            Default::default(),
+            w!("STATIC"),
+            w!("cursor-map"),
+            WS_POPUP,
+            320,
+            112,
+            640,
+            480,
+            None,
+            None,
+        )
+        .unwrap();
+        let origin = bound_client_origin(host).unwrap();
+        let client = crate::win32::geometry::client_rect(host).unwrap();
+        let mid_x = client.right / 2;
+        let mid_y = client.bottom / 2;
+        let screen_mid = POINT {
+            x: origin.x + mid_x,
+            y: origin.y + mid_y,
+        };
+        let unscaled = map_screen_point_to_logical(
+            host,
+            screen_mid,
+            client.right as u32,
+            client.bottom as u32,
+        );
+        let scaled = map_screen_point_to_logical(host, screen_mid, mid_x as u32, mid_y as u32);
+        destroy_window(host);
+        assert!(origin.x > 0 && origin.y > 0);
+        assert_eq!(unscaled, POINT { x: mid_x, y: mid_y });
+        assert_eq!(
+            scaled,
+            POINT {
+                x: mid_x / 2,
+                y: mid_y / 2,
+            }
+        );
     }
 }

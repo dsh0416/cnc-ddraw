@@ -39,6 +39,15 @@ pub(crate) fn subclassed_hwnd() -> Option<HWND> {
 }
 
 pub(crate) unsafe extern "system" fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> BOOL {
+    // SAFETY: The original trampoline takes the same Win32 arguments.
+    unsafe { get_client_rect_or(hwnd, rect, original::GetClientRect) }
+}
+
+pub(crate) unsafe fn get_client_rect_or(
+    hwnd: HWND,
+    rect: *mut RECT,
+    physical: unsafe extern "system" fn(HWND, *mut RECT) -> BOOL,
+) -> BOOL {
     if !rect.is_null() {
         if let Some(value) = hook_logic::virtual_window_rect(hwnd, false) {
             // SAFETY: Caller passed a non-null writable RECT pointer per Win32 GetClientRect.
@@ -47,7 +56,7 @@ pub(crate) unsafe extern "system" fn GetClientRect(hwnd: HWND, rect: *mut RECT) 
         }
     }
     // SAFETY: Forwarding unchanged ABI arguments to Win32 GetClientRect.
-    unsafe { original::GetClientRect(hwnd, rect) }
+    unsafe { physical(hwnd, rect) }
 }
 
 pub(crate) unsafe extern "system" fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> BOOL {
@@ -97,6 +106,15 @@ pub(crate) unsafe fn client_to_screen_or(
 }
 
 pub(crate) unsafe extern "system" fn ScreenToClient(hwnd: HWND, pt: *mut POINT) -> BOOL {
+    // SAFETY: The original trampoline takes the same Win32 arguments.
+    unsafe { screen_to_client_or(hwnd, pt, original::ScreenToClient) }
+}
+
+pub(crate) unsafe fn screen_to_client_or(
+    hwnd: HWND,
+    pt: *mut POINT,
+    physical: unsafe extern "system" fn(HWND, *mut POINT) -> BOOL,
+) -> BOOL {
     if !pt.is_null() {
         // SAFETY: Caller passed a valid, initialized mutable POINT per Win32 ScreenToClient.
         let point = unsafe { &mut *pt };
@@ -105,23 +123,48 @@ pub(crate) unsafe extern "system" fn ScreenToClient(hwnd: HWND, pt: *mut POINT) 
         }
     }
     // SAFETY: Forwarding unchanged ABI arguments to Win32 ScreenToClient.
-    unsafe { original::ScreenToClient(hwnd, pt) }
+    unsafe { physical(hwnd, pt) }
 }
 
 pub(crate) unsafe extern "system" fn GetCursorPos(pt: *mut POINT) -> BOOL {
+    // SAFETY: The original trampoline takes the same Win32 arguments.
+    unsafe { get_cursor_pos_or(pt, original::GetCursorPos) }
+}
+
+pub(crate) unsafe fn get_cursor_pos_or(
+    pt: *mut POINT,
+    physical: unsafe extern "system" fn(*mut POINT) -> BOOL,
+) -> BOOL {
     if pt.is_null() {
         return BOOL(0);
     }
-    let Some(pos) = hook_logic::virtual_cursor_pos() else {
-        return BOOL(0);
-    };
-    // SAFETY: Caller passed a non-null writable POINT pointer per Win32 GetCursorPos.
-    unsafe { pt.write(pos) };
-    BOOL(1)
+    if let Some(pos) = hook_logic::virtual_cursor_pos() {
+        let Some(pos) = pos else {
+            return BOOL(0);
+        };
+        // SAFETY: Caller passed a non-null writable POINT pointer per Win32 GetCursorPos.
+        unsafe { pt.write(pos) };
+        return BOOL(1);
+    }
+    // SAFETY: Forwarding unchanged ABI arguments to Win32 GetCursorPos.
+    unsafe { physical(pt) }
 }
 
 pub(crate) unsafe extern "system" fn SetCursorPos(x: i32, y: i32) -> BOOL {
-    BOOL::from(hook_logic::set_virtual_cursor_pos(x, y))
+    // SAFETY: The original trampoline takes the same Win32 arguments.
+    unsafe { set_cursor_pos_or(x, y, original::SetCursorPos) }
+}
+
+pub(crate) unsafe fn set_cursor_pos_or(
+    x: i32,
+    y: i32,
+    physical: unsafe extern "system" fn(i32, i32) -> BOOL,
+) -> BOOL {
+    if let Some(ok) = hook_logic::set_virtual_cursor_pos(x, y) {
+        return BOOL::from(ok);
+    }
+    // SAFETY: Forwarding unchanged ABI arguments to Win32 SetCursorPos.
+    unsafe { physical(x, y) }
 }
 
 pub(crate) unsafe extern "system" fn ClipCursor(rect: *const RECT) -> BOOL {
@@ -143,7 +186,18 @@ pub(crate) unsafe extern "system" fn GetClipCursor(rect: *mut RECT) -> BOOL {
 }
 
 pub(crate) unsafe extern "system" fn WindowFromPoint(point: POINT) -> HWND {
-    hook_logic::virtual_window_from_point(point)
+    // SAFETY: The original trampoline takes the same Win32 arguments.
+    unsafe { window_from_point_or(point, original::WindowFromPoint) }
+}
+
+pub(crate) unsafe fn window_from_point_or(
+    point: POINT,
+    physical: unsafe extern "system" fn(POINT) -> HWND,
+) -> HWND {
+    hook_logic::virtual_window_from_point(point).unwrap_or_else(|| {
+        // SAFETY: Forwarding unchanged ABI arguments to Win32 WindowFromPoint.
+        unsafe { physical(point) }
+    })
 }
 
 pub(crate) unsafe extern "system" fn SetWindowPos(

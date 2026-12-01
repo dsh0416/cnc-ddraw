@@ -107,11 +107,6 @@ pub(crate) fn clip_cursor(rect: Option<&RECT>) -> bool {
     unsafe { original::ClipCursor(rect.map_or(std::ptr::null(), std::ptr::from_ref)).as_bool() }
 }
 
-pub(crate) fn window_from_point(pt: POINT) -> HWND {
-    // SAFETY: WindowFromPoint takes a POINT by value and returns a handle or NULL.
-    unsafe { original::WindowFromPoint(pt) }
-}
-
 pub(crate) fn get_capture() -> HWND {
     // SAFETY: GetCapture takes no arguments.
     unsafe { GetCapture() }
