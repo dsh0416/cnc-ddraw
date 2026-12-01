@@ -45,7 +45,12 @@ impl GameImages {
 static GAME_IMAGES: OnceLock<GameImages> = OnceLock::new();
 static INSTALL: Mutex<()> = Mutex::new(());
 static GAME_CLIENT_TO_SCREEN: OnceLock<ClientToScreen::Proc> = OnceLock::new();
+static GAME_SCREEN_TO_CLIENT: OnceLock<ScreenToClient::Proc> = OnceLock::new();
 static GAME_GET_WINDOW_RECT: OnceLock<GetWindowRect::Proc> = OnceLock::new();
+static GAME_GET_CLIENT_RECT: OnceLock<GetClientRect::Proc> = OnceLock::new();
+static GAME_GET_CURSOR_POS: OnceLock<GetCursorPos::Proc> = OnceLock::new();
+static GAME_SET_CURSOR_POS: OnceLock<SetCursorPos::Proc> = OnceLock::new();
+static GAME_WINDOW_FROM_POINT: OnceLock<WindowFromPoint::Proc> = OnceLock::new();
 
 fn install_game_geometry_imports(module: HMODULE) {
     let exe = std::env::current_exe().ok();
@@ -58,9 +63,11 @@ fn install_game_geometry_imports(module: HMODULE) {
         return;
     }
 
-    // The game subtracts the client origin from window rectangles when painting
-    // menus into the primary surface. Both imports must use the same coordinates
-    // even when a USER32 export cannot be hotpatched or is reached via a shim.
+    // The game combines window geometry, coordinate conversions, and cursor queries
+    // across battlefield blits, battle menus, and hover tooltips (ToolTipManager calls
+    // GetCursorPos followed by ScreenToClient). All of these imports must share one
+    // coordinate space even when a USER32 export cannot be hotpatched or is reached
+    // via an AppCompat shim.
     // SAFETY: Each callback and saved function slot use the ABI of the named import.
     unsafe {
         install_game_geometry_import(
@@ -71,9 +78,39 @@ fn install_game_geometry_imports(module: HMODULE) {
         );
         install_game_geometry_import(
             module,
+            c"ScreenToClient",
+            &GAME_SCREEN_TO_CLIENT,
+            game_screen_to_client as ScreenToClient::Proc,
+        );
+        install_game_geometry_import(
+            module,
             c"GetWindowRect",
             &GAME_GET_WINDOW_RECT,
             game_get_window_rect as GetWindowRect::Proc,
+        );
+        install_game_geometry_import(
+            module,
+            c"GetClientRect",
+            &GAME_GET_CLIENT_RECT,
+            game_get_client_rect as GetClientRect::Proc,
+        );
+        install_game_geometry_import(
+            module,
+            c"GetCursorPos",
+            &GAME_GET_CURSOR_POS,
+            game_get_cursor_pos as GetCursorPos::Proc,
+        );
+        install_game_geometry_import(
+            module,
+            c"SetCursorPos",
+            &GAME_SET_CURSOR_POS,
+            game_set_cursor_pos as SetCursorPos::Proc,
+        );
+        install_game_geometry_import(
+            module,
+            c"WindowFromPoint",
+            &GAME_WINDOW_FROM_POINT,
+            game_window_from_point as WindowFromPoint::Proc,
         );
     }
 }
@@ -118,12 +155,52 @@ unsafe extern "system" fn game_client_to_screen(hwnd: HWND, pt: *mut POINT) -> B
     unsafe { hooks::client_to_screen_or(hwnd, pt, physical) }
 }
 
+unsafe extern "system" fn game_screen_to_client(hwnd: HWND, pt: *mut POINT) -> BOOL {
+    let physical = *GAME_SCREEN_TO_CLIENT
+        .get()
+        .expect("published before replacing the import");
+    // SAFETY: The original import and this callback have the same Win32 ABI.
+    unsafe { hooks::screen_to_client_or(hwnd, pt, physical) }
+}
+
 unsafe extern "system" fn game_get_window_rect(hwnd: HWND, rect: *mut RECT) -> BOOL {
     let physical = *GAME_GET_WINDOW_RECT
         .get()
         .expect("published before replacing the import");
     // SAFETY: The original import and this callback have the same Win32 ABI.
     unsafe { hooks::get_window_rect_or(hwnd, rect, physical) }
+}
+
+unsafe extern "system" fn game_get_client_rect(hwnd: HWND, rect: *mut RECT) -> BOOL {
+    let physical = *GAME_GET_CLIENT_RECT
+        .get()
+        .expect("published before replacing the import");
+    // SAFETY: The original import and this callback have the same Win32 ABI.
+    unsafe { hooks::get_client_rect_or(hwnd, rect, physical) }
+}
+
+unsafe extern "system" fn game_get_cursor_pos(pt: *mut POINT) -> BOOL {
+    let physical = *GAME_GET_CURSOR_POS
+        .get()
+        .expect("published before replacing the import");
+    // SAFETY: The original import and this callback have the same Win32 ABI.
+    unsafe { hooks::get_cursor_pos_or(pt, physical) }
+}
+
+unsafe extern "system" fn game_set_cursor_pos(x: i32, y: i32) -> BOOL {
+    let physical = *GAME_SET_CURSOR_POS
+        .get()
+        .expect("published before replacing the import");
+    // SAFETY: The original import and this callback have the same Win32 ABI.
+    unsafe { hooks::set_cursor_pos_or(x, y, physical) }
+}
+
+unsafe extern "system" fn game_window_from_point(point: POINT) -> HWND {
+    let physical = *GAME_WINDOW_FROM_POINT
+        .get()
+        .expect("published before replacing the import");
+    // SAFETY: The original import and this callback have the same Win32 ABI.
+    unsafe { hooks::window_from_point_or(point, physical) }
 }
 
 fn module_image(module: HMODULE) -> Result<Range<usize>> {

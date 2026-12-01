@@ -30,6 +30,10 @@ typedef HRESULT (WINAPI *DllGetClassObjectFn)(REFCLSID, REFIID, void **);
 typedef HRESULT (WINAPI *DllCanUnloadNowFn)(void);
 typedef BOOL (WINAPI *GetClientRectFn)(HWND, LPRECT);
 typedef BOOL (WINAPI *GetWindowRectFn)(HWND, LPRECT);
+typedef BOOL (WINAPI *ScreenToClientFn)(HWND, LPPOINT);
+typedef BOOL (WINAPI *GetCursorPosFn)(LPPOINT);
+typedef BOOL (WINAPI *SetCursorPosFn)(int, int);
+typedef HWND (WINAPI *WindowFromPointFn)(POINT);
 
 static HRESULT WINAPI count_modes_cb(DDSURFACEDESC2 *desc, void *ctx) {
     unsigned *count = (unsigned *)ctx;
@@ -555,13 +559,22 @@ static int exercise_client_origin(IDirectDraw *draw) {
     HWND window = CreateWindowExW(0, L"STATIC", L"Yuri's Revenge client origin", WS_POPUP,
                                   320, 112, 640, 480, NULL, NULL, GetModuleHandleW(NULL), NULL);
     HWND menu;
+    const RECT logical_client = {0, 0, 640, 480};
     const RECT logical_menu = {32, 48, 232, 148};
     const RECT physical_menu = {352, 160, 552, 260};
     const GetWindowRectFn initial_get_window_rect = GetWindowRect;
+    const GetClientRectFn initial_get_client_rect = GetClientRect;
+    const ScreenToClientFn initial_screen_to_client = ScreenToClient;
+    const GetCursorPosFn initial_get_cursor_pos = GetCursorPos;
+    const SetCursorPosFn initial_set_cursor_pos = SetCursorPos;
+    const WindowFromPointFn initial_window_from_point = WindowFromPoint;
     const POINT zero = {0, 0};
     POINT physical = {0, 0};
     POINT point = {0, 0};
+    POINT cursor = {0, 0};
+    POINT saved_cursor = {0, 0};
     RECT menu_rect;
+    RECT client_rect;
     REQUIRE(window);
     menu = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD, 32, 48, 200, 100, window, NULL,
                            GetModuleHandleW(NULL), NULL);
@@ -579,14 +592,46 @@ static int exercise_client_origin(IDirectDraw *draw) {
     point = zero;
     REQUIRE(MapWindowPoints(window, NULL, &point, 1) && point.x == physical.x && point.y == physical.y);
 
-    // The direct GetWindowRect import must work independently of the USER32 hotpatch.
+    // Direct coordinate and cursor imports must work independently of USER32 hotpatching.
     REQUIRE(GetWindowRect != initial_get_window_rect);
+    REQUIRE(GetClientRect != initial_get_client_rect);
+    REQUIRE(ScreenToClient != initial_screen_to_client);
+    REQUIRE(GetCursorPos != initial_get_cursor_pos);
+    REQUIRE(SetCursorPos != initial_set_cursor_pos);
+    REQUIRE(WindowFromPoint != initial_window_from_point);
     CHECK(IDirectDraw_SetDisplayMode(draw, 640, 480, 16));
     REQUIRE(GetWindowRect(menu, &menu_rect) && EqualRect(&menu_rect, &logical_menu));
+    REQUIRE(GetClientRect(window, &client_rect) && EqualRect(&client_rect, &logical_client));
+
+    // ToolTipManager queries GetCursorPos followed by ScreenToClient; both must stay in logical space.
+    point.x = 500;
+    point.y = 300;
+    REQUIRE(ScreenToClient(window, &point) && point.x == 500 && point.y == 300);
+    point.x = 52;
+    point.y = 78;
+    REQUIRE(ScreenToClient(menu, &point) && point.x == 20 && point.y == 30);
+    if (GetCursorPos(&cursor)) {
+        REQUIRE(cursor.x >= 0 && cursor.x < 640 && cursor.y >= 0 && cursor.y < 480);
+        saved_cursor = cursor;
+        REQUIRE(ScreenToClient(window, &cursor)
+                && cursor.x == saved_cursor.x && cursor.y == saved_cursor.y);
+    } else {
+        REQUIRE(GetLastError() == ERROR_ACCESS_DENIED);
+    }
+    REQUIRE(SetCursorPos(123, 234));
+    point.x = 10;
+    point.y = 10;
+    REQUIRE(WindowFromPoint(point) == window);
 
     CHECK(IDirectDraw_SetCooperativeLevel(draw, window, DDSCL_NORMAL));
     point = zero;
     REQUIRE(ClientToScreen(window, &point) && point.x == physical.x && point.y == physical.y);
+    point.x = physical.x + 17;
+    point.y = physical.y + 29;
+    REQUIRE(ScreenToClient(window, &point) && point.x == 17 && point.y == 29);
+    point.x = physical_menu.left + 20;
+    point.y = physical_menu.top + 30;
+    REQUIRE(ScreenToClient(menu, &point) && point.x == 20 && point.y == 30);
     REQUIRE(GetWindowRect(menu, &menu_rect) && EqualRect(&menu_rect, &physical_menu));
     REQUIRE(IDirectDraw_Release(draw) == 0);
     DestroyWindow(window);

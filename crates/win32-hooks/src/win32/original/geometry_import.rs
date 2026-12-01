@@ -41,14 +41,22 @@ fn find_slot(info: &MODULEINFO, name: &[u8]) -> Option<Slot> {
     let descriptor_count = bytes.len() / size_of::<ImageImportDescriptor>();
     let (descriptors, _) =
         pod::slice_from_bytes::<ImageImportDescriptor>(&bytes, descriptor_count).ok()?;
-    let user32 = descriptors
+    descriptors
         .iter()
         .take_while(|descriptor| !descriptor.is_null())
-        .find(|descriptor| {
-            let name = b"user32.dll\0";
-            read_image(info, descriptor.name.get(LE), name.len())
-                .is_some_and(|bytes| bytes.eq_ignore_ascii_case(name))
-        })?;
+        .filter(|descriptor| {
+            let dll = b"user32.dll\0";
+            read_image(info, descriptor.name.get(LE), dll.len())
+                .is_some_and(|bytes| bytes.eq_ignore_ascii_case(dll))
+        })
+        .find_map(|descriptor| find_in_descriptor(info, descriptor, name))
+}
+
+fn find_in_descriptor(
+    info: &MODULEINFO,
+    user32: &ImageImportDescriptor,
+    name: &[u8],
+) -> Option<Slot> {
     let lookup_rva = user32.original_first_thunk.get(LE);
     let iat_rva = user32.first_thunk.get(LE);
     if lookup_rva == 0 || iat_rva == 0 {
