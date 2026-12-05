@@ -10,7 +10,7 @@ use windows::Win32::Foundation::HWND;
 
 use crate::compat;
 use crate::config::{self, RendererBackend};
-use crate::surface::{PixelFormat, SurfaceSlot};
+use crate::surface::{PixelFormat, SurfaceData, SurfaceSlot};
 use crate::window::{self, compute_viewport, OverlayWindow};
 use shader_glslp::FilterChain;
 
@@ -54,6 +54,34 @@ fn params_bytes(format: PixelFormat) -> [u8; 16] {
     out
 }
 
+#[derive(Default)]
+struct UploadedIndices {
+    version: Option<u64>,
+    // A surface descriptor can expose the pixels to writes outside Lock/Unlock.
+    snapshot: Vec<u8>,
+}
+
+impl UploadedIndices {
+    /// Records the source for this texture and returns whether it needs an upload.
+    fn update(&mut self, surface: &mut SurfaceData) -> bool {
+        if let Some(version) = surface.pixel_version() {
+            self.snapshot.clear();
+            return self.version.replace(version) != Some(version);
+        }
+
+        self.version = None;
+        let pixels = surface.pixel_slice();
+        if self.snapshot == pixels {
+            return false;
+        }
+        self.snapshot.clear();
+        if self.snapshot.try_reserve_exact(pixels.len()).is_ok() {
+            self.snapshot.extend_from_slice(pixels);
+        }
+        true
+    }
+}
+
 struct UploadedFrame {
     raw_texture: wgpu::Texture,
     raw_format: wgpu::TextureFormat,
@@ -62,6 +90,7 @@ struct UploadedFrame {
     bindings: wgpu::BindGroup,
     last_format: Option<PixelFormat>,
     last_lut: Option<[[u8; 4]; 256]>,
+    indices: UploadedIndices,
 }
 
 impl UploadedFrame {
@@ -136,6 +165,7 @@ impl UploadedFrame {
             bindings,
             last_format: None,
             last_lut: None,
+            indices: UploadedIndices::default(),
         }
     }
 }
@@ -355,18 +385,11 @@ impl Renderer {
         let _ = self.overlay.sync_to_owner();
     }
 
-    fn upload_frame(
-        &mut self,
-        width: u32,
-        height: u32,
-        pitch: u32,
-        format: PixelFormat,
-        pixels: &[u8],
-        lut: &[[u8; 4]; 256],
-    ) {
+    fn upload_frame(&mut self, surface: &mut SurfaceData, lut: &[[u8; 4]; 256]) {
+        let format = surface.pixel_format();
         let size = wgpu::Extent3d {
-            width,
-            height,
+            width: surface.width,
+            height: surface.height,
             depth_or_array_layers: 1,
         };
         let raw_format = raw_texture_format(format);
@@ -414,12 +437,15 @@ impl Renderer {
             );
             frame.last_lut = Some(*lut);
         }
+        if format == PixelFormat::Indexed && !frame.indices.update(surface) {
+            return;
+        }
         self.queue.write_texture(
             frame.raw_texture.as_image_copy(),
-            pixels,
+            surface.pixel_slice(),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(pitch),
+                bytes_per_row: Some(surface.pitch()),
                 rows_per_image: None,
             },
             size,
@@ -460,7 +486,7 @@ impl Renderer {
         // staging pixels into wgpu's upload buffer (~20-30 us) so concurrent worker threads
         // calling Primary->Lock() are never stalled across swapchain acquire/present.
         let (width, height) = {
-            let guard = primary.lock();
+            let mut guard = primary.lock();
             let busy = if allow_current_thread_lock {
                 guard.locked_by_other_thread()
             } else {
@@ -480,9 +506,8 @@ impl Renderer {
             let min_row = width
                 .checked_mul(format.bytes() as u32)
                 .ok_or_else(|| PresentError::Fatal("frame row size overflow".into()))?;
-            let pixels = guard.pixel_slice();
             if pitch < min_row
-                || (pitch as usize).checked_mul(height as usize) != Some(pixels.len())
+                || (pitch as usize).checked_mul(height as usize) != Some(guard.byte_len())
             {
                 return Err(PresentError::Fatal(
                     "incorrect raw frame buffer length".into(),
@@ -492,7 +517,7 @@ impl Renderer {
                 .build_lut()
                 .map_err(|err| PresentError::Fatal(format!("building frame LUT: {err}")))?;
             window::sync_presented_size(width, height);
-            self.upload_frame(width, height, pitch, format, pixels, &lut);
+            self.upload_frame(&mut guard, &lut);
             on_uploaded();
             (width, height)
         };
@@ -642,5 +667,63 @@ impl Renderer {
             ));
         }
         Ok(PresentOutcome::Presented)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{draw::DisplayShared, palette, surface};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::{DirectDraw::*, Gdi::PALETTEENTRY};
+
+    #[test]
+    fn palette_animation_reuses_indices_until_pixels_change() {
+        let display = DisplayShared::new(4, 2, 8);
+        let primary_desc = DDSURFACEDESC {
+            dwSize: size_of::<DDSURFACEDESC>() as u32,
+            dwFlags: DDSD_CAPS as u32,
+            ddsCaps: DDSCAPS {
+                dwCaps: DDSCAPS_PRIMARYSURFACE as u32,
+            },
+            ..Default::default()
+        };
+        let mut colors = [PALETTEENTRY::default(); 256];
+        let mut indices = UploadedIndices::default();
+        // SAFETY: The descriptors and palette entries live through each COM call.
+        unsafe {
+            let primary = surface::create_surface(display.clone(), &primary_desc).unwrap();
+            let slot = display.primary_slot().unwrap();
+            let palette = palette::create_palette(
+                (DDPCAPS_8BIT | DDPCAPS_ALLOW256) as u32,
+                colors.as_ptr(),
+                display,
+            )
+            .unwrap();
+            primary.SetPalette(&palette).unwrap();
+            assert!(indices.update(&mut slot.lock()));
+            colors[0].peRed = 255;
+            palette.SetEntries(0, 0, 1, colors.as_mut_ptr()).unwrap();
+            assert_eq!(slot.lock().build_lut().unwrap()[0], [255, 0, 0, 255]);
+            assert!(!indices.update(&mut slot.lock()));
+
+            let mut desc = DDSURFACEDESC {
+                dwSize: primary_desc.dwSize,
+                ..Default::default()
+            };
+            primary
+                .Lock(std::ptr::null_mut(), &mut desc, 0, HANDLE::default())
+                .unwrap();
+            *desc.lpSurface.cast::<u8>() = 1;
+            primary.Unlock(desc.lpSurface).unwrap();
+            assert!(indices.update(&mut slot.lock()));
+
+            primary.GetSurfaceDesc(&mut desc).unwrap();
+            indices.update(&mut slot.lock());
+            assert!(!indices.update(&mut slot.lock()));
+            *desc.lpSurface.cast::<u8>() = 2;
+            assert!(indices.update(&mut slot.lock()));
+            assert!(UploadedIndices::default().update(&mut slot.lock()));
+        }
     }
 }

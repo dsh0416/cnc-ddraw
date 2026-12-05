@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -350,6 +351,8 @@ pub(super) struct OverlayState {
 
 /// The byte allocation and the layout used to address it travel together when flipping or resizing.
 pub(super) struct PixelStorage {
+    version: Option<u64>,
+    pointer_exposed: bool,
     pub(super) pitch: usize,
     pub(super) pixel_offset: usize,
     pub(super) image_len: usize,
@@ -384,6 +387,8 @@ impl PixelStorage {
             .and_then(|v| v.checked_add(bottom_guard))
             .ok_or(E_OUTOFMEMORY)?;
         Ok(Self {
+            version: None,
+            pointer_exposed: false,
             pitch,
             pixel_offset,
             image_len,
@@ -462,6 +467,20 @@ impl SurfaceData {
         self.format
     }
 
+    pub(crate) fn pixel_version(&mut self) -> Option<u64> {
+        if self.storage.pointer_exposed {
+            return None;
+        }
+        // Versions are unique across surfaces, including replacements of the same size.
+        static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
+        Some(
+            *self
+                .storage
+                .version
+                .get_or_insert_with(|| NEXT_VERSION.fetch_add(1, Ordering::Relaxed)),
+        )
+    }
+
     pub fn pitch(&self) -> u32 {
         self.storage.pitch as u32
     }
@@ -516,6 +535,7 @@ impl SurfaceData {
 
     pub(super) fn bump_uniqueness(&mut self) {
         self.uniqueness = self.uniqueness.wrapping_add(1);
+        self.storage.version = None;
     }
 
     pub(super) fn full_rect(&self) -> RECT {
@@ -557,6 +577,13 @@ impl SurfaceData {
             return Err(DDERR_INVALIDRECT.into());
         }
         Ok(r)
+    }
+
+    pub(super) fn exposed_desc(&mut self, backbuffer_count: u32) -> DDSURFACEDESC {
+        // GetSurfaceDesc and enumeration expose a pointer independently of Lock/Unlock.
+        // Subsequent writes through it can bypass the surface uniqueness counter.
+        self.storage.pointer_exposed = true;
+        self.desc(backbuffer_count)
     }
 
     pub(super) fn desc(&self, backbuffer_count: u32) -> DDSURFACEDESC {

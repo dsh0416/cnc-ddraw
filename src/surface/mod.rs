@@ -282,11 +282,13 @@ pub fn duplicate_surface(
 pub fn surface_desc(surface: &IDirectDrawSurface) -> Result<DDSURFACEDESC> {
     let obj = surface.cast_object_ref::<Surface>()?;
     let count = obj.backbuffer_chain_len();
-    Ok(obj.read()?.desc(count))
+    Ok(obj.write()?.exposed_desc(count))
 }
 
 pub fn matches_desc(surface: &IDirectDrawSurface, filter: &DDSURFACEDESC) -> Result<bool> {
-    let desc = surface_desc(surface)?;
+    let obj = surface.cast_object_ref::<Surface>()?;
+    let count = obj.backbuffer_chain_len();
+    let desc = obj.read()?.desc(count);
     if filter.dwFlags & DDSD_CAPS as u32 != 0
         && desc.ddsCaps.dwCaps & filter.ddsCaps.dwCaps != filter.ddsCaps.dwCaps
     {
@@ -1391,7 +1393,7 @@ impl IDirectDrawSurface_Impl for Surface_Impl {
         // SAFETY: Caller passes a sized `DDSURFACEDESC` output buffer.
         let out = unsafe { descriptor::output(out)? };
         let count = self.backbuffer_chain_len();
-        out.write(self.read()?.desc(count));
+        out.write(self.write()?.exposed_desc(count));
         Ok(())
     }
 
@@ -1831,7 +1833,9 @@ impl IDirectDrawSurface4_Impl for Surface_Impl {
         // SAFETY: Caller passes a sized `DDSURFACEDESC2` output buffer.
         let out = unsafe { descriptor::output(out)? };
         let count = self.backbuffer_chain_len();
-        out.write(descriptor::desc_to_desc2(&self.read()?.desc(count)));
+        out.write(descriptor::desc_to_desc2(
+            &self.write()?.exposed_desc(count),
+        ));
         Ok(())
     }
 
