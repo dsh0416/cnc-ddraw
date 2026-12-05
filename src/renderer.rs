@@ -10,9 +10,12 @@ use windows::Win32::Foundation::HWND;
 
 use crate::compat;
 use crate::config::{self, RendererBackend};
-use crate::surface::{PixelFormat, SurfaceData, SurfaceSlot};
+use crate::surface::SurfaceSlot;
 use crate::window::{self, compute_viewport, OverlayWindow};
 use shader_glslp::FilterChain;
+
+mod upload;
+use upload::FrameTextures;
 
 const SLOW_FRAME_THRESHOLD: Duration = Duration::from_millis(30);
 const SLOW_FRAME_LOG_INTERVAL: Duration = Duration::from_millis(500);
@@ -36,136 +39,6 @@ impl std::fmt::Display for PresentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Recoverable(m) | Self::DeviceLost(m) | Self::Fatal(m) => f.write_str(m),
-        }
-    }
-}
-
-fn raw_texture_format(format: PixelFormat) -> wgpu::TextureFormat {
-    match format {
-        PixelFormat::Indexed => wgpu::TextureFormat::R8Uint,
-        PixelFormat::Rgb555 | PixelFormat::Rgb565 => wgpu::TextureFormat::R16Uint,
-        PixelFormat::Xrgb => wgpu::TextureFormat::R32Uint,
-    }
-}
-
-fn params_bytes(format: PixelFormat) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    out[..4].copy_from_slice(&(format as u32).to_le_bytes());
-    out
-}
-
-#[derive(Default)]
-struct UploadedIndices {
-    version: Option<u64>,
-    // A surface descriptor can expose the pixels to writes outside Lock/Unlock.
-    snapshot: Vec<u8>,
-}
-
-impl UploadedIndices {
-    /// Records the source for this texture and returns whether it needs an upload.
-    fn update(&mut self, surface: &mut SurfaceData) -> bool {
-        if let Some(version) = surface.pixel_version() {
-            self.snapshot.clear();
-            return self.version.replace(version) != Some(version);
-        }
-
-        self.version = None;
-        let pixels = surface.pixel_slice();
-        if self.snapshot == pixels {
-            return false;
-        }
-        self.snapshot.clear();
-        if self.snapshot.try_reserve_exact(pixels.len()).is_ok() {
-            self.snapshot.extend_from_slice(pixels);
-        }
-        true
-    }
-}
-
-struct UploadedFrame {
-    raw_texture: wgpu::Texture,
-    raw_format: wgpu::TextureFormat,
-    lut_texture: wgpu::Texture,
-    params_buffer: wgpu::Buffer,
-    bindings: wgpu::BindGroup,
-    last_format: Option<PixelFormat>,
-    last_lut: Option<[[u8; 4]; 256]>,
-    indices: UploadedIndices,
-}
-
-impl UploadedFrame {
-    fn new(
-        device: &wgpu::Device,
-        pipeline: &wgpu::RenderPipeline,
-        target_format: wgpu::TextureFormat,
-        size: wgpu::Extent3d,
-        raw_format: wgpu::TextureFormat,
-    ) -> Self {
-        let raw_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("DirectDraw raw primary pixels"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: raw_format,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        // Match the transfer function of the target to preserve exact game byte colors.
-        let lut_format = if target_format.is_srgb() {
-            wgpu::TextureFormat::Rgba8UnormSrgb
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
-        };
-        let lut_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("DirectDraw palette/gamma LUT"),
-            size: wgpu::Extent3d {
-                width: 256,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: lut_format,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("DirectDraw present params"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let raw_view = raw_texture.create_view(&Default::default());
-        let lut_view = lut_texture.create_view(&Default::default());
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("DirectDraw frame bindings"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&raw_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&lut_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: params_buffer.as_entire_binding(),
-                },
-            ],
-        });
-        UploadedFrame {
-            raw_texture,
-            raw_format,
-            lut_texture,
-            params_buffer,
-            bindings,
-            last_format: None,
-            last_lut: None,
-            indices: UploadedIndices::default(),
         }
     }
 }
@@ -200,6 +73,37 @@ fn pick_present_mode(caps: &wgpu::SurfaceCapabilities, vsync: bool) -> wgpu::Pre
     }
 }
 
+fn create_present_pipeline(
+    device: &wgpu::Device,
+    target_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("DirectDraw GPU unpack and blit"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("present.wgsl").into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("DirectDraw presentation"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(target_format.into())],
+        }),
+        multiview: None,
+        cache: None,
+    })
+}
+
 pub struct Renderer {
     // Keep wgpu surface/device ahead of `overlay` so the swapchain drops before DestroyWindow.
     surface: wgpu::Surface<'static>,
@@ -210,7 +114,9 @@ pub struct Renderer {
     configured: bool,
     pipeline: wgpu::RenderPipeline,
     filter_chain: Option<FilterChain>,
-    frame: Option<UploadedFrame>,
+    frame: FrameTextures,
+    // Upload precedes swapchain acquisition, which can time out before Original is drawn.
+    original_dirty: bool,
     last_slow_log: Option<Instant>,
     slow_frames_since_log: u32,
     overlay: OverlayWindow,
@@ -315,31 +221,7 @@ impl Renderer {
             surface_cfg.format
         };
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("DirectDraw GPU unpack and blit"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("present.wgsl").into()),
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("DirectDraw presentation"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(unpack_target_format.into())],
-            }),
-            multiview: None,
-            cache: None,
-        });
+        let pipeline = create_present_pipeline(&device, unpack_target_format);
         if device_lost.load(Ordering::Relaxed) {
             return Err("GPU device lost during initialization".into());
         }
@@ -365,6 +247,7 @@ impl Renderer {
                 );
             }
         }
+        let frame = FrameTextures::new(&device, &pipeline, unpack_target_format);
         Ok(Self {
             surface,
             device,
@@ -374,7 +257,8 @@ impl Renderer {
             configured: false,
             pipeline,
             filter_chain,
-            frame: None,
+            frame,
+            original_dirty: true,
             last_slow_log: None,
             slow_frames_since_log: 0,
             overlay,
@@ -383,73 +267,6 @@ impl Renderer {
 
     pub fn sync_overlay(&mut self) {
         let _ = self.overlay.sync_to_owner();
-    }
-
-    fn upload_frame(&mut self, surface: &mut SurfaceData, lut: &[[u8; 4]; 256]) {
-        let format = surface.pixel_format();
-        let size = wgpu::Extent3d {
-            width: surface.width,
-            height: surface.height,
-            depth_or_array_layers: 1,
-        };
-        let raw_format = raw_texture_format(format);
-        if self
-            .frame
-            .as_ref()
-            .is_some_and(|frame| frame.raw_texture.size() != size || frame.raw_format != raw_format)
-        {
-            self.frame = None;
-        }
-        let unpack_format = if self.filter_chain.is_some() {
-            wgpu::TextureFormat::Rgba8Unorm
-        } else {
-            self.config.format
-        };
-        let frame = self.frame.get_or_insert_with(|| {
-            UploadedFrame::new(
-                &self.device,
-                &self.pipeline,
-                unpack_format,
-                size,
-                raw_format,
-            )
-        });
-        if frame.last_format != Some(format) {
-            self.queue
-                .write_buffer(&frame.params_buffer, 0, &params_bytes(format));
-            frame.last_format = Some(format);
-        }
-        if frame.last_lut.as_ref() != Some(lut) {
-            let lut_bytes = lut.as_flattened();
-            self.queue.write_texture(
-                frame.lut_texture.as_image_copy(),
-                lut_bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256 * 4),
-                    rows_per_image: None,
-                },
-                wgpu::Extent3d {
-                    width: 256,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
-            frame.last_lut = Some(*lut);
-        }
-        if format == PixelFormat::Indexed && !frame.indices.update(surface) {
-            return;
-        }
-        self.queue.write_texture(
-            frame.raw_texture.as_image_copy(),
-            surface.pixel_slice(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(surface.pitch()),
-                rows_per_image: None,
-            },
-            size,
-        );
     }
 
     /// Presents the primary surface while holding its mutex ONLY for the brief GPU texture
@@ -517,7 +334,9 @@ impl Renderer {
                 .build_lut()
                 .map_err(|err| PresentError::Fatal(format!("building frame LUT: {err}")))?;
             window::sync_presented_size(width, height);
-            self.upload_frame(&mut guard, &lut);
+            self.original_dirty |= self
+                .frame
+                .upload(&self.device, &self.queue, &mut guard, &lut);
             on_uploaded();
             (width, height)
         };
@@ -575,13 +394,14 @@ impl Renderer {
             }
         };
         self.configured = !output.suboptimal;
-        let frame = self.frame.as_ref().expect("frame uploaded above");
+        let bindings = self.frame.bindings();
         let view = output.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let viewport = compute_viewport(width, height, target_w, target_h, config::get().maintas);
         if let Some(chain) = self.filter_chain.as_mut() {
+            if let Some(orig_view) =
+                chain.prepare_original_if_changed(&self.device, width, height, self.original_dirty)
             {
-                let orig_view = chain.prepare_original_target(&self.device, width, height);
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("DirectDraw unpack to Original"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -596,7 +416,7 @@ impl Renderer {
                     ..Default::default()
                 });
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &frame.bindings, &[]);
+                pass.set_bind_group(0, bindings, &[]);
                 pass.draw(0..3, 0..1);
             }
             chain.render(&self.device, &self.queue, &mut encoder, &view, viewport);
@@ -617,10 +437,11 @@ impl Renderer {
             let (vx, vy, vw, vh) = viewport;
             pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &frame.bindings, &[]);
+            pass.set_bind_group(0, bindings, &[]);
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([encoder.finish()]);
+        self.original_dirty = false;
         let t_after_submit = trace.then(Instant::now);
         output.present();
         if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) = (
@@ -672,7 +493,8 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::upload::UploadedPixels;
+    use crate::surface::PixelChanges;
     use crate::{draw::DisplayShared, palette, surface};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Graphics::{DirectDraw::*, Gdi::PALETTEENTRY};
@@ -689,7 +511,7 @@ mod tests {
             ..Default::default()
         };
         let mut colors = [PALETTEENTRY::default(); 256];
-        let mut indices = UploadedIndices::default();
+        let mut pixels = UploadedPixels::default();
         // SAFETY: The descriptors and palette entries live through each COM call.
         unsafe {
             let primary = surface::create_surface(display.clone(), &primary_desc).unwrap();
@@ -701,11 +523,11 @@ mod tests {
             )
             .unwrap();
             primary.SetPalette(&palette).unwrap();
-            assert!(indices.update(&mut slot.lock()));
+            assert_ne!(pixels.update(&mut slot.lock()), PixelChanges::Unchanged);
             colors[0].peRed = 255;
             palette.SetEntries(0, 0, 1, colors.as_mut_ptr()).unwrap();
             assert_eq!(slot.lock().build_lut().unwrap()[0], [255, 0, 0, 255]);
-            assert!(!indices.update(&mut slot.lock()));
+            assert_eq!(pixels.update(&mut slot.lock()), PixelChanges::Unchanged);
 
             let mut desc = DDSURFACEDESC {
                 dwSize: primary_desc.dwSize,
@@ -716,14 +538,17 @@ mod tests {
                 .unwrap();
             *desc.lpSurface.cast::<u8>() = 1;
             primary.Unlock(desc.lpSurface).unwrap();
-            assert!(indices.update(&mut slot.lock()));
+            assert_ne!(pixels.update(&mut slot.lock()), PixelChanges::Unchanged);
 
             primary.GetSurfaceDesc(&mut desc).unwrap();
-            indices.update(&mut slot.lock());
-            assert!(!indices.update(&mut slot.lock()));
+            pixels.update(&mut slot.lock());
+            assert_eq!(pixels.update(&mut slot.lock()), PixelChanges::Unchanged);
             *desc.lpSurface.cast::<u8>() = 2;
-            assert!(indices.update(&mut slot.lock()));
-            assert!(UploadedIndices::default().update(&mut slot.lock()));
+            assert_ne!(pixels.update(&mut slot.lock()), PixelChanges::Unchanged);
+            assert_eq!(
+                UploadedPixels::default().update(&mut slot.lock()),
+                PixelChanges::Full
+            );
         }
     }
 }

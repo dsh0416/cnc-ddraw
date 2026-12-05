@@ -2,8 +2,9 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::lut::load_png_rgba;
 use crate::preset::{load_preset, FramebufferFormat, PassConfig, ShaderPreset, WrapMode};
@@ -72,7 +73,6 @@ struct LoadedLut {
 }
 
 struct RenderTarget {
-    texture: wgpu::Texture,
     view: wgpu::TextureView,
     width: u32,
     height: u32,
@@ -86,7 +86,6 @@ impl RenderTarget {
         width: u32,
         height: u32,
         format: wgpu::TextureFormat,
-        extra_usage: wgpu::TextureUsages,
     ) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -99,14 +98,11 @@ impl RenderTarget {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | extra_usage,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
         Self {
-            texture,
             view,
             width: width.max(1),
             height: height.max(1),
@@ -125,7 +121,17 @@ struct CompiledGpuPass {
     uniform_fields: Vec<UniformField>,
     uniform_bytes: Vec<u8>,
     texture_bindings: Vec<TextureBinding>,
+    bind_groups: VecDeque<PassBindings>,
 }
+
+struct PassBindings {
+    views: Vec<wgpu::TextureView>,
+    group: wgpu::BindGroup,
+}
+
+// Repeated frames can produce many combinations of historical inputs. Keep only
+// a small working set instead of retaining every combination a preset has seen.
+const MAX_BIND_GROUPS_PER_PASS: usize = 8;
 
 pub struct FilterChain {
     passes: Vec<CompiledGpuPass>,
@@ -134,14 +140,15 @@ pub struct FilterChain {
     quad_vb: wgpu::Buffer,
     samplers: HashMap<(bool, WrapMode), wgpu::Sampler>,
     clamp_to_border_supported: bool,
-    original: Option<RenderTarget>,
+    originals: Vec<Arc<RenderTarget>>,
+    current_original: usize,
     pass_targets: Vec<Option<RenderTarget>>,
-    history: Vec<RenderTarget>,
+    // Newest first. Repeated frames can reference the same unpacked image.
+    history: VecDeque<Arc<RenderTarget>>,
     history_needed: usize,
-    history_filled: usize,
-    history_cursor: usize,
     blit_pipeline: Option<wgpu::RenderPipeline>,
     blit_bgl: Option<wgpu::BindGroupLayout>,
+    blit_group: Option<wgpu::BindGroup>,
     frame_count: u32,
 }
 
@@ -284,23 +291,25 @@ impl FilterChain {
 
         let pass_targets = (0..passes.len()).map(|_| None).collect();
 
-        Ok(Self {
+        let mut chain = Self {
             passes,
             alias_to_pass,
             luts,
             quad_vb,
             samplers: HashMap::new(),
             clamp_to_border_supported,
-            original: None,
+            originals: Vec::new(),
+            current_original: 0,
             pass_targets,
-            history: Vec::new(),
+            history: VecDeque::new(),
             history_needed,
-            history_filled: 0,
-            history_cursor: 0,
             blit_pipeline,
             blit_bgl,
+            blit_group: None,
             frame_count: 0,
-        })
+        };
+        chain.prepare_samplers(device);
+        Ok(chain)
     }
 
     /// Ensures the offscreen `Original` target matches the current DirectDraw logical frame size
@@ -311,39 +320,47 @@ impl FilterChain {
         width: u32,
         height: u32,
     ) -> &wgpu::TextureView {
-        let needs_recreate = self
-            .original
-            .as_ref()
-            .is_none_or(|t| t.width != width || t.height != height);
-        if needs_recreate {
-            let extra = if self.history_needed > 0 {
-                wgpu::TextureUsages::COPY_SRC
-            } else {
-                wgpu::TextureUsages::empty()
-            };
-            self.original = Some(RenderTarget::new(
-                device,
-                "RetroArch Original",
-                width,
-                height,
-                wgpu::TextureFormat::Rgba8Unorm,
-                extra,
-            ));
-            self.history.clear();
-            self.history_filled = 0;
-            self.history_cursor = 0;
-            for h in 0..self.history_needed {
-                self.history.push(RenderTarget::new(
+        self.prepare_original_if_changed(device, width, height, true)
+            .expect("new input always needs an unpack target")
+    }
+
+    /// Returns a target to unpack changed input into. With unchanged input, the
+    /// current Original remains available to the next render, including its history passes.
+    pub fn prepare_original_if_changed(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        input_changed: bool,
+    ) -> Option<&wgpu::TextureView> {
+        if let Some(current) = self.originals.get(self.current_original) {
+            if (width, height) != (current.width, current.height) {
+                for pass in &mut self.passes {
+                    pass.bind_groups.clear();
+                }
+                self.history.clear();
+                self.originals.clear();
+            } else if !input_changed {
+                return None;
+            }
+        }
+        // The pool owns one reference per image. Every other reference occupies
+        // a history slot that must stay readable throughout this frame's passes.
+        self.current_original = self
+            .originals
+            .iter()
+            .position(|image| Arc::strong_count(image) == 1)
+            .unwrap_or_else(|| {
+                self.originals.push(Arc::new(RenderTarget::new(
                     device,
-                    &format!("RetroArch History {h}"),
+                    "RetroArch Original",
                     width,
                     height,
                     wgpu::TextureFormat::Rgba8Unorm,
-                    wgpu::TextureUsages::COPY_DST,
-                ));
-            }
-        }
-        &self.original.as_ref().expect("created above").view
+                )));
+                self.originals.len() - 1
+            });
+        Some(&self.originals[self.current_original].view)
     }
 
     /// Executes all shader passes from `Original` to the final swapchain view inside `viewport`.
@@ -356,9 +373,10 @@ impl FilterChain {
         swapchain_view: &wgpu::TextureView,
         viewport: (u32, u32, u32, u32),
     ) {
-        let Some((orig_w, orig_h)) = self.original.as_ref().map(|t| (t.width, t.height)) else {
+        let Some(original) = self.originals.get(self.current_original) else {
             return;
         };
+        let (orig_w, orig_h) = (original.width, original.height);
         let (vx, vy, vw, vh) = viewport;
         let max_dim = device.limits().max_texture_dimension_2d;
 
@@ -367,6 +385,7 @@ impl FilterChain {
         let mut pass_sizes: Vec<(u32, u32)> = Vec::with_capacity(pass_count);
         let mut prev_w = orig_w;
         let mut prev_h = orig_h;
+        let mut resized_target = false;
         for (idx, pass) in self.passes.iter().enumerate() {
             let is_last = idx + 1 == pass_count;
             let (out_w, out_h) = if pass.renders_directly {
@@ -381,13 +400,16 @@ impl FilterChain {
                     t.width != out_w || t.height != out_h || t.format != pass.target_format
                 });
                 if needs_alloc {
+                    resized_target = true;
+                    if is_last {
+                        self.blit_group = None;
+                    }
                     self.pass_targets[idx] = Some(RenderTarget::new(
                         device,
                         &format!("RetroArch Pass {idx} FBO"),
                         out_w,
                         out_h,
                         pass.target_format,
-                        wgpu::TextureUsages::empty(),
                     ));
                 }
             } else {
@@ -396,22 +418,10 @@ impl FilterChain {
             prev_w = out_w;
             prev_h = out_h;
         }
-
-        // Pre-ensure every sampler needed by this frame exists in `self.samplers`.
-        let mut sampler_keys: Vec<(bool, WrapMode)> = Vec::new();
-        for pass in &self.passes {
-            let linear = pass.config.filter_linear.unwrap_or(false);
-            sampler_keys.push((linear, pass.config.wrap_mode));
-        }
-        for lut in &self.luts {
-            sampler_keys.push((lut.linear, lut.wrap_mode));
-        }
-        if let Some(last) = self.passes.last() {
-            let linear = last.config.filter_linear.unwrap_or(false);
-            sampler_keys.push((linear, WrapMode::ClampToEdge));
-        }
-        for (linear, wrap) in sampler_keys {
-            self.ensure_sampler(device, linear, wrap);
+        if resized_target {
+            for pass in &mut self.passes {
+                pass.bind_groups.clear();
+            }
         }
 
         // 2. Execute each pass in order.
@@ -448,40 +458,8 @@ impl FilterChain {
                 queue.write_buffer(&pass.uniform_buffer, 0, &pass.uniform_bytes);
             }
 
-            // Build bind group for this pass.
+            let group_idx = self.prepare_pass_bindings(device, idx);
             let pass = &self.passes[idx];
-            let mut entries: Vec<wgpu::BindGroupEntry<'_>> =
-                Vec::with_capacity(1 + pass.texture_bindings.len() * 2);
-            entries.push(wgpu::BindGroupEntry {
-                binding: 0,
-                resource: pass.uniform_buffer.as_entire_binding(),
-            });
-
-            let pass_linear = pass.config.filter_linear.unwrap_or(false);
-            let pass_wrap = pass.config.wrap_mode;
-
-            for tb in &pass.texture_bindings {
-                let (tex_view, smp_key) =
-                    self.resolve_texture_and_sampler(idx, &tb.semantic, pass_linear, pass_wrap);
-                let sampler = self
-                    .samplers
-                    .get(&smp_key)
-                    .expect("sampler pre-created above");
-                entries.push(wgpu::BindGroupEntry {
-                    binding: tb.tex_binding,
-                    resource: wgpu::BindingResource::TextureView(tex_view),
-                });
-                entries.push(wgpu::BindGroupEntry {
-                    binding: tb.smp_binding,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                });
-            }
-
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("RetroArch Pass {idx} BindGroup")),
-                layout: &pass.bind_group_layout,
-                entries: &entries,
-            });
 
             let target_view = if pass.renders_directly {
                 swapchain_view
@@ -516,7 +494,7 @@ impl FilterChain {
                     rpass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
                 }
                 rpass.set_pipeline(&pass.pipeline);
-                rpass.set_bind_group(0, &bind_group, &[]);
+                rpass.set_bind_group(0, &pass.bind_groups[group_idx].group, &[]);
                 rpass.set_vertex_buffer(0, self.quad_vb.slice(..));
                 rpass.draw(0..4, 0..1);
             }
@@ -528,24 +506,23 @@ impl FilterChain {
             let last_target = self.pass_targets[last_idx]
                 .as_ref()
                 .expect("last FBO allocated for blit");
-            let last_linear = self.passes[last_idx].config.filter_linear.unwrap_or(false);
-            let sampler = self
-                .samplers
-                .get(&(last_linear, WrapMode::ClampToEdge))
-                .expect("blit sampler pre-created");
-            let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("RetroArch final blit BindGroup"),
-                layout: blit_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&last_target.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                ],
+            let blit_bg = self.blit_group.get_or_insert_with(|| {
+                let linear = self.passes[last_idx].config.filter_linear.unwrap_or(false);
+                let sampler = &self.samplers[&(linear, WrapMode::ClampToEdge)];
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("RetroArch final blit BindGroup"),
+                    layout: blit_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&last_target.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                    ],
+                })
             });
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("RetroArch final viewport blit"),
@@ -562,29 +539,94 @@ impl FilterChain {
             });
             rpass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
             rpass.set_pipeline(blit_pipeline);
-            rpass.set_bind_group(0, &blit_bg, &[]);
+            rpass.set_bind_group(0, &*blit_bg, &[]);
             rpass.draw(0..3, 0..1);
         }
 
-        // 4. Snapshot `Original` into the history ring buffer if any pass uses `Prev*Texture`.
+        // Advance history even when the input repeats: PrevNTexture counts presented frames.
         if self.history_needed > 0 {
-            if let Some(orig) = self.original.as_ref() {
-                let slot = self.history_cursor;
-                encoder.copy_texture_to_texture(
-                    orig.texture.as_image_copy(),
-                    self.history[slot].texture.as_image_copy(),
-                    wgpu::Extent3d {
-                        width: orig.width,
-                        height: orig.height,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                self.history_cursor = (self.history_cursor + 1) % self.history_needed;
-                self.history_filled = (self.history_filled + 1).min(self.history_needed);
+            if self.history.len() == self.history_needed {
+                self.history.pop_back();
             }
+            self.history
+                .push_front(self.originals[self.current_original].clone());
         }
 
         self.frame_count = self.frame_count.wrapping_add(1);
+    }
+
+    fn prepare_pass_bindings(&mut self, device: &wgpu::Device, idx: usize) -> usize {
+        let pass = &self.passes[idx];
+        let linear = pass.config.filter_linear.unwrap_or(false);
+        let wrap = pass.config.wrap_mode;
+        // Uniform buffers and per-binding sampler settings are fixed at preset load.
+        // Compare the actual views so rotations and partial history during warm-up
+        // select the correct group even when several history ages share one image.
+        if let Some(hit) = pass.bind_groups.iter().position(|cached| {
+            cached
+                .views
+                .iter()
+                .zip(&pass.texture_bindings)
+                .all(|(view, binding)| {
+                    view == self
+                        .resolve_texture_and_sampler(idx, &binding.semantic, linear, wrap)
+                        .0
+                })
+        }) {
+            return hit;
+        }
+        let mut views = Vec::with_capacity(pass.texture_bindings.len());
+        let mut entries = Vec::with_capacity(1 + pass.texture_bindings.len() * 2);
+        entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: pass.uniform_buffer.as_entire_binding(),
+        });
+        for binding in &pass.texture_bindings {
+            let (view, key) =
+                self.resolve_texture_and_sampler(idx, &binding.semantic, linear, wrap);
+            views.push(view.clone());
+            entries.push(wgpu::BindGroupEntry {
+                binding: binding.tex_binding,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: binding.smp_binding,
+                resource: wgpu::BindingResource::Sampler(&self.samplers[&key]),
+            });
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&format!("RetroArch Pass {idx} BindGroup")),
+            layout: &pass.bind_group_layout,
+            entries: &entries,
+        });
+        let cached = &mut self.passes[idx].bind_groups;
+        if cached.len() == MAX_BIND_GROUPS_PER_PASS {
+            cached.pop_front();
+        }
+        cached.push_back(PassBindings { views, group });
+        cached.len() - 1
+    }
+
+    fn prepare_samplers(&mut self, device: &wgpu::Device) {
+        let mut sampler_keys = Vec::new();
+        for pass in &self.passes {
+            sampler_keys.push((
+                pass.config.filter_linear.unwrap_or(false),
+                pass.config.wrap_mode,
+            ));
+        }
+        for lut in &self.luts {
+            sampler_keys.push((lut.linear, lut.wrap_mode));
+        }
+        if let Some(last) = self.passes.last() {
+            sampler_keys.push((
+                last.config.filter_linear.unwrap_or(false),
+                WrapMode::ClampToEdge,
+            ));
+        }
+        for (linear, wrap) in sampler_keys {
+            self.ensure_sampler(device, linear, wrap);
+        }
     }
 
     fn ensure_sampler(&mut self, device: &wgpu::Device, linear: bool, wrap: WrapMode) {
@@ -626,7 +668,7 @@ impl FilterChain {
         default_linear: bool,
         default_wrap: WrapMode,
     ) -> (&'a wgpu::TextureView, (bool, WrapMode)) {
-        let orig_view = &self.original.as_ref().expect("original exists").view;
+        let orig_view = &self.originals[self.current_original].view;
         match semantic {
             TextureSemantic::Source => {
                 if pass_idx == 0 {
@@ -665,16 +707,11 @@ impl FilterChain {
                 (orig_view, (default_linear, default_wrap))
             }
             TextureSemantic::PrevFrame(age) => {
-                if self.history_filled > 0 && !self.history.is_empty() {
-                    let clamped_age = (*age).min(self.history_filled - 1);
-                    let len = self.history.len();
-                    // `history_cursor` points to the oldest slot (next to overwrite), so the most
-                    // recent previous frame (`age = 0`) is at `(cursor + len - 1) % len`.
-                    let idx = (self.history_cursor + len - 1 - (clamped_age % len)) % len;
-                    (&self.history[idx].view, (default_linear, default_wrap))
-                } else {
-                    (orig_view, (default_linear, default_wrap))
-                }
+                let prev = self.history.get(*age).or_else(|| self.history.back());
+                (
+                    prev.map_or(orig_view, |t| &t.view),
+                    (default_linear, default_wrap),
+                )
             }
             TextureSemantic::Lut(name) => {
                 if let Some(lut) = self
@@ -816,6 +853,7 @@ fn build_gpu_pass(
         uniform_fields: compiled.uniform_fields,
         uniform_bytes: vec![0u8; uniform_size],
         texture_bindings: compiled.texture_bindings,
+        bind_groups: VecDeque::new(),
     }
 }
 
@@ -1112,6 +1150,7 @@ mod tests {
     #[test]
     fn multipass_glslp_with_lut_alias_history_and_params_renders_on_gpu() {
         let Some((device, queue)) = test_device() else {
+            eprintln!("Skipping filter-chain readback: no supported GPU test device");
             return;
         };
 
@@ -1148,6 +1187,7 @@ void main() {
 #elif defined(FRAGMENT)
 uniform sampler2D Texture;
 uniform sampler2D PrevTexture;
+uniform sampler2D Prev1Texture;
 uniform float BOOST;
 varying vec2 v_uv;
 
@@ -1161,7 +1201,7 @@ vec4 read_it(sampler2D s, vec2 uv) {
 void main() {
     vec4 cur = read_it(Texture, v_uv);
     vec4 prev = texture2D(PrevTexture, v_uv);
-    gl_FragColor = vec4(cur.r * BOOST, cur.g, prev.b, 1.0);
+    gl_FragColor = vec4(cur.r * BOOST, texture2D(Prev1Texture, v_uv).g, prev.b, 1.0);
 }
 #endif
 "#;
@@ -1181,12 +1221,13 @@ void main() {
 #elif defined(FRAGMENT)
 uniform sampler2D BoostedTexture;
 uniform sampler2D TintLUT;
+uniform int FrameCount;
 in vec2 uv;
 out vec4 FragColor;
 void main() {
     vec4 c = texture(BoostedTexture, uv);
     vec4 lut = texture(TintLUT, uv);
-    FragColor = vec4(c.rgb * lut.rgb, 1.0);
+    FragColor = vec4(c.rgb * lut.rgb, 1.0 - float(FrameCount) / 16.0);
 }
 #endif
 "#;
@@ -1239,42 +1280,66 @@ BOOST = "2.0"
             });
             let out_view = out_tex.create_view(&Default::default());
 
-            // Frame 0: fill Original with (0.5, 0.25, 0.75, 1.0).
-            // Pass 0 -> (0.5 * 2.0 = 1.0, 0.25, 0.75, 1.0).
-            // Pass 1 -> * LUT (128/255 ≈ 0.502, 1.0, 1.0) => (~128, ~64, ~191, 255).
-            let mut enc = device.create_command_encoder(&Default::default());
-            {
-                let orig = chain.prepare_original_target(&device, 2, 2);
-                let _rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("fill original"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: orig,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.5,
-                                g: 0.25,
-                                b: 0.75,
-                                a: 1.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
+            // Red uses current * BOOST * LUT (~current), green uses Prev1 and blue uses Prev.
+            // Unchanged frames advance both previous-frame ages and the FrameCount uniform.
+            let frames = [
+                (2, false, Some(32), [32, 32, 32]),
+                (2, false, None, [32, 32, 32]),
+                (2, true, Some(64), [64, 32, 32]),
+                (2, true, Some(96), [96, 32, 64]),
+                (2, false, None, [96, 64, 96]),
+                (2, true, Some(16), [16, 96, 96]),
+                (2, false, None, [16, 96, 16]),
+                (3, false, Some(48), [48, 48, 48]), // Resize resets history and forces unpack.
+            ];
+            let mut stable_pass_group = None;
+            let mut stable_blit_group = None;
+            for (frame_number, (size, changed, fill, expected)) in frames.into_iter().enumerate() {
+                let mut enc = device.create_command_encoder(&Default::default());
+                let target = chain.prepare_original_if_changed(&device, size, size, changed);
+                assert_eq!(target.is_some(), fill.is_some());
+                if let (Some(orig), Some(gray)) = (target, fill) {
+                    let gray = f64::from(gray) / 255.0;
+                    let _rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("fill original"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: orig,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: gray,
+                                    g: gray,
+                                    b: gray,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                }
+                chain.render(&device, &queue, &mut enc, &out_view, (0, 0, 4, 4));
+                queue.submit([enc.finish()]);
+                if size == 2 {
+                    let group = &chain.passes[1].bind_groups[0].group;
+                    assert_eq!(
+                        group,
+                        stable_pass_group.get_or_insert_with(|| group.clone())
+                    );
+                    assert_eq!(chain.passes[1].bind_groups.len(), 1);
+                }
+                if let Some(blit) = &chain.blit_group {
+                    assert_eq!(blit, stable_blit_group.get_or_insert_with(|| blit.clone()));
+                }
+                let alpha = ((1.0 - frame_number as f32 / 16.0) * 255.0).round() as u8;
+                let expected = [expected[0], expected[1], expected[2], alpha];
+                let actual = readback_pixel(&device, &queue, &out_tex);
+                assert!(
+                    actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2),
+                    "frame {frame_number}, {fmt:?}: expected {expected:?}, got {actual:?}"
+                );
             }
-            chain.render(&device, &queue, &mut enc, &out_view, (0, 0, 4, 4));
-            queue.submit([enc.finish()]);
-
-            let px = readback_pixel(&device, &queue, &out_tex);
-            assert!(
-                (px[0] as i32 - 128).abs() <= 2
-                    && (px[1] as i32 - 64).abs() <= 2
-                    && (px[2] as i32 - 191).abs() <= 2
-                    && px[3] == 255,
-                "unexpected pixel for {fmt:?}: {px:?}"
-            );
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

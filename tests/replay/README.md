@@ -19,3 +19,21 @@ $env:WGPU_BACKEND = 'dx12'
 `cpu` uses offscreen surfaces. `present` opens a window and flips after every blit. Both report frame throughput as CSV, including the verified sequence hash. Timings exclude fixture loading, surface initialization, verification and warmup.
 
 To compare two builds, copy each x86 DLL beside the player as `ddraw.dll` in turn and run the same commands with the same fixture, repeat count and configuration. Check that the verified frame count and sequence hash match before comparing throughput.
+
+### Texture reuse workloads
+
+Pass a workload after the repeat count to reuse the fixture images in a different presentation pattern.
+
+| Workload | Operations per iteration |
+| --- | --- |
+| `static` | Present the same XRGB front buffer again. |
+| `patch` | Alternate the upper-left 32×32 pixels between two RGB565 sources, blit that patch to the XRGB front buffer and present it. |
+| `flip` | Flip between two prefilled XRGB buffers without writing either one. |
+
+```powershell
+foreach ($mode in 'static', 'patch', 'flip') {
+    & "$replay\replay.exe" present "$replay\synthetic-rgb565.ddrp" 8 $mode
+}
+```
+
+The verification pass checks every pixel of each presented DirectDraw surface against its expected image. The CSV measures wall time spent issuing the DirectDraw operations, including any presentation backpressure. Shader presets can be selected with `shader=` in `ddraw.ini` beside the player. Use `cpu` with the same arguments for a windowless control that omits wgpu presentation.

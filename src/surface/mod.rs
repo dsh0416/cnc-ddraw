@@ -7,6 +7,7 @@ mod dc;
 mod model;
 
 pub use model::{pixel_format, PixelFormat, SurfaceData, SurfaceSlot};
+pub(crate) use model::{PixelChanges, MAX_BACKBUFFERS};
 
 use std::ffi::c_void;
 use std::mem::{size_of, ManuallyDrop};
@@ -31,7 +32,7 @@ use model::{
     DDERR_DCALREADYCREATED, DDERR_INVALIDCAPS, DDERR_INVALIDPIXELFORMAT, DDERR_INVALIDRECT,
     DDERR_MOREDATA, DDERR_NOCLIPPERATTACHED, DDERR_NOCOLORKEY, DDERR_NODC, DDERR_NOPALETTEATTACHED,
     DDERR_NOTAOVERLAYSURFACE, DDERR_NOTFLIPPABLE, DDERR_NOTFOUND, DDERR_NOTLOCKED,
-    DDERR_SURFACEALREADYATTACHED, DDERR_SURFACENOTATTACHED, MAX_BACKBUFFERS,
+    DDERR_SURFACEALREADYATTACHED, DDERR_SURFACENOTATTACHED,
 };
 
 /// # Safety
@@ -473,7 +474,7 @@ impl Surface {
                 local,
                 opts,
             );
-            dst.bump_uniqueness();
+            dst.mark_pixels_changed(dest_rect);
         } else {
             let (src, mut dst) = lock_pair_ready(&source.data, &self.data, wait)?;
             dst.bounds(Some(dest_rect))?;
@@ -496,7 +497,7 @@ impl Surface {
                 src_rect,
                 opts,
             );
-            dst.bump_uniqueness();
+            dst.mark_pixels_changed(dest_rect);
         }
         Ok(())
     }
@@ -530,7 +531,7 @@ impl Surface {
             color,
             dk,
         );
-        dst.bump_uniqueness();
+        dst.mark_pixels_changed(rect);
         Ok(())
     }
 
@@ -905,13 +906,23 @@ impl Surface {
         desc.dwFlags |= DDSD_LPSURFACE as u32;
         data.access = Access::Locked {
             rect: r,
+            read_only: flags & DDLOCK_READONLY as u32 != 0 && flags & DDLOCK_WRITEONLY as u32 == 0,
             owner_tid: thread::current().id(),
         };
         Ok(desc)
     }
 
     fn finish_unlock(&self, mut data: std::sync::MutexGuard<'_, SurfaceData>) -> Result<()> {
-        data.bump_uniqueness();
+        if let Access::Locked {
+            rect,
+            read_only: false,
+            ..
+        } = data.access
+        {
+            data.mark_pixels_changed(rect);
+        } else {
+            data.bump_uniqueness();
+        }
         drop(data);
         // Refresh *while* `Access::Locked` is still held by this thread. Engines like Red Alert 2
         // decrement `DSurface.LockCount` to 0 before calling `IDirectDrawSurface::Unlock` and clear
@@ -1106,7 +1117,9 @@ impl Surface {
     }
 
     fn change_uniqueness_value_impl(&self) -> Result<()> {
-        self.write()?.bump_uniqueness();
+        let mut data = self.write()?;
+        let rect = data.full_rect();
+        data.mark_pixels_changed(rect);
         Ok(())
     }
 
@@ -1560,7 +1573,8 @@ impl IDirectDrawSurface_Impl for Surface_Impl {
         let len = data.storage.image_len;
         let pitch = data.storage.pitch;
         let dst_start = data.storage.pixel_offset;
-        data.bump_uniqueness();
+        let rect = data.full_rect();
+        data.mark_pixels_changed(rect);
         let new_uniqueness = data.uniqueness;
         let SurfaceData {
             ref mut storage,
@@ -2003,6 +2017,94 @@ impl IDirectDrawSurface7_Impl for Surface_Impl {
 mod tests {
     use super::*;
     use model::DDERR_SURFACEBUSY;
+
+    #[test]
+    fn pixel_damage_follows_the_allocation_through_flips() {
+        let display = DisplayShared::new(12, 8, 16);
+        let desc = DDSURFACEDESC {
+            dwSize: size_of::<DDSURFACEDESC>() as u32,
+            dwFlags: (DDSD_CAPS | DDSD_BACKBUFFERCOUNT) as u32,
+            dwBackBufferCount: 1,
+            ddsCaps: DDSCAPS {
+                dwCaps: (DDSCAPS_PRIMARYSURFACE | DDSCAPS_COMPLEX | DDSCAPS_FLIP) as u32,
+            },
+            ..Default::default()
+        };
+        // SAFETY: Both surfaces own their pixels. COM outputs and lock rectangles live
+        // through the calls, and Unlock releases the pointer returned by Lock.
+        unsafe {
+            let front = create_surface(display.clone(), &desc).unwrap();
+            let slot = display.primary_slot().unwrap();
+            let mut back = None;
+            front
+                .GetAttachedSurface(
+                    &mut DDSCAPS {
+                        dwCaps: DDSCAPS_BACKBUFFER as u32,
+                    },
+                    &mut back,
+                )
+                .unwrap();
+            let back = back.unwrap();
+            let initial_id = slot.lock().storage_id();
+            assert_eq!(slot.lock().take_pixel_changes(None), PixelChanges::Full);
+            let before = slot.lock().pixel_version();
+
+            let mut lock_desc = DDSURFACEDESC {
+                dwSize: desc.dwSize,
+                ..Default::default()
+            };
+            let mut rect = RECT {
+                left: 1,
+                top: 2,
+                right: 4,
+                bottom: 4,
+            };
+            front
+                .Lock(
+                    &mut rect,
+                    &mut lock_desc,
+                    DDLOCK_READONLY as u32,
+                    HANDLE::default(),
+                )
+                .unwrap();
+            front.Unlock(lock_desc.lpSurface).unwrap();
+            assert_eq!(
+                slot.lock().take_pixel_changes(before),
+                PixelChanges::Unchanged
+            );
+
+            front
+                .Lock(&mut rect, &mut lock_desc, 0, HANDLE::default())
+                .unwrap();
+            *lock_desc.lpSurface.cast::<u8>() = 5;
+            front.Unlock(lock_desc.lpSurface).unwrap();
+            front.BltFast(3, 3, &back, &mut rect, 0).unwrap();
+            front.Flip(None, 0).unwrap();
+            assert_ne!(slot.lock().storage_id(), initial_id);
+            front.Flip(&back, 0).unwrap();
+            assert_eq!(slot.lock().storage_id(), initial_id);
+            let expected = RECT {
+                left: 1,
+                top: 2,
+                right: 6,
+                bottom: 5,
+            };
+            assert_eq!(
+                slot.lock().take_pixel_changes(before),
+                PixelChanges::Rect(expected)
+            );
+            assert_eq!(slot.lock().take_pixel_changes(before), PixelChanges::Full);
+
+            let before_dc = slot.lock().pixel_version();
+            let mut dc = HDC::default();
+            front.GetDC(&mut dc).unwrap();
+            front.ReleaseDC(dc).unwrap();
+            assert_eq!(
+                slot.lock().take_pixel_changes(before_dc),
+                PixelChanges::Full
+            );
+        }
+    }
 
     #[test]
     fn custom_surface_pitch_round_trips_through_gdi_and_rejects_partial_resize() {

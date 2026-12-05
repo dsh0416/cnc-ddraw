@@ -40,7 +40,7 @@ pub(super) const DDERR_NODC: HRESULT = dd_hresult(586);
 pub(super) const DDERR_DCALREADYCREATED: HRESULT = dd_hresult(620);
 pub(super) const DDERR_MOREDATA: HRESULT = dd_hresult(690);
 
-pub(super) const MAX_BACKBUFFERS: u32 = 8;
+pub(crate) const MAX_BACKBUFFERS: u32 = 8;
 const TOP_GUARD_LINES: usize = 64;
 const BOTTOM_GUARD_LINES: usize = 200;
 const MAX_TOP_GUARD_BYTES: usize = 256 * 1024;
@@ -203,6 +203,7 @@ pub(super) enum Access {
     Ready,
     Locked {
         rect: RECT,
+        read_only: bool,
         owner_tid: ThreadId,
     },
     Gdi {
@@ -349,9 +350,19 @@ pub(super) struct OverlayState {
     pub(super) visible: bool,
 }
 
-/// The byte allocation and the layout used to address it travel together when flipping or resizing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PixelChanges {
+    Unchanged,
+    Rect(RECT),
+    Full,
+}
+
+/// The allocation, layout and pending writes travel together when flipping or resizing.
 pub(super) struct PixelStorage {
-    version: Option<u64>,
+    id: u64,
+    version: u64,
+    checkpoint: Option<u64>,
+    dirty_rect: Option<RECT>,
     pointer_exposed: bool,
     pub(super) pitch: usize,
     pub(super) pixel_offset: usize,
@@ -386,8 +397,12 @@ impl PixelStorage {
             .checked_add(image_len)
             .and_then(|v| v.checked_add(bottom_guard))
             .ok_or(E_OUTOFMEMORY)?;
+        static NEXT_STORAGE_ID: AtomicU64 = AtomicU64::new(1);
         Ok(Self {
-            version: None,
+            id: NEXT_STORAGE_ID.fetch_add(1, Ordering::Relaxed),
+            version: 0,
+            checkpoint: None,
+            dirty_rect: None,
             pointer_exposed: false,
             pitch,
             pixel_offset,
@@ -467,18 +482,32 @@ impl SurfaceData {
         self.format
     }
 
-    pub(crate) fn pixel_version(&mut self) -> Option<u64> {
-        if self.storage.pointer_exposed {
-            return None;
+    pub(crate) fn storage_id(&self) -> u64 {
+        self.storage.id
+    }
+
+    /// Versions identify contents within one storage allocation.
+    pub(crate) fn pixel_version(&self) -> Option<u64> {
+        (!self.storage.pointer_exposed).then_some(self.storage.version)
+    }
+
+    /// Returns all writes since the previous upload of this storage. A consumer with
+    /// an older baseline can still use it by uploading the full image.
+    pub(crate) fn take_pixel_changes(&mut self, last_version: Option<u64>) -> PixelChanges {
+        let Some(version) = self.pixel_version() else {
+            return PixelChanges::Full;
+        };
+        let rect = self.storage.dirty_rect.take();
+        let checkpoint = self.storage.checkpoint.replace(version);
+        if last_version == Some(version) {
+            return PixelChanges::Unchanged;
         }
-        // Versions are unique across surfaces, including replacements of the same size.
-        static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
-        Some(
-            *self
-                .storage
-                .version
-                .get_or_insert_with(|| NEXT_VERSION.fetch_add(1, Ordering::Relaxed)),
-        )
+        match rect {
+            Some(rect) if last_version == checkpoint && rect != self.full_rect() => {
+                PixelChanges::Rect(rect)
+            }
+            _ => PixelChanges::Full,
+        }
     }
 
     pub fn pitch(&self) -> u32 {
@@ -529,13 +558,34 @@ impl SurfaceData {
         self.caps & DDSCAPS_PRIMARYSURFACE as u32 != 0
     }
 
+    pub(crate) fn is_flippable(&self) -> bool {
+        self.caps & DDSCAPS_FLIP as u32 != 0
+    }
+
     pub(super) fn is_overlay(&self) -> bool {
         self.caps & DDSCAPS_OVERLAY as u32 != 0
     }
 
     pub(super) fn bump_uniqueness(&mut self) {
         self.uniqueness = self.uniqueness.wrapping_add(1);
-        self.storage.version = None;
+    }
+
+    pub(super) fn mark_pixels_changed(&mut self, rect: RECT) {
+        self.bump_uniqueness();
+        self.storage.version = self.storage.version.wrapping_add(1);
+        // Offscreen blit targets need no damage tracking until their first upload.
+        if self.storage.checkpoint.is_none() {
+            return;
+        }
+        self.storage.dirty_rect = Some(match self.storage.dirty_rect {
+            Some(old) => RECT {
+                left: old.left.min(rect.left),
+                top: old.top.min(rect.top),
+                right: old.right.max(rect.right),
+                bottom: old.bottom.max(rect.bottom),
+            },
+            None => rect,
+        });
     }
 
     pub(super) fn full_rect(&self) -> RECT {
@@ -583,6 +633,8 @@ impl SurfaceData {
         // GetSurfaceDesc and enumeration expose a pointer independently of Lock/Unlock.
         // Subsequent writes through it can bypass the surface uniqueness counter.
         self.storage.pointer_exposed = true;
+        self.storage.checkpoint = None;
+        self.storage.dirty_rect = None;
         self.desc(backbuffer_count)
     }
 
