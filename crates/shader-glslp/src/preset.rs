@@ -153,25 +153,29 @@ fn load_standalone_glsl(path: &Path) -> Result<ShaderPreset, String> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let mut pass0 = PassConfig::default_for_shader(path.to_path_buf());
-    pass0.scale_type_x = Some(ScaleType::Viewport);
-    pass0.scale_type_y = Some(ScaleType::Viewport);
-    pass0.scale_x = Some(1.0);
-    pass0.scale_y = Some(1.0);
-
-    let mut passes = vec![pass0];
+    // Classic cnc-ddraw enables hardware interpolation for its standalone
+    // *bilinear.glsl shaders, including the default Catmull-Rom shader.
+    let linear = path.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("bilinear.glsl")
+    });
+    let viewport_pass = |shader_path| PassConfig {
+        filter_linear: linear.then_some(true),
+        scale_type_x: Some(ScaleType::Viewport),
+        scale_type_y: Some(ScaleType::Viewport),
+        scale_x: Some(1.0),
+        scale_y: Some(1.0),
+        ..PassConfig::default_for_shader(shader_path)
+    };
+    let mut passes = vec![viewport_pass(path.to_path_buf())];
 
     // Classic cnc-ddraw convention: `<shader>.glsl.pass1` runs as a second pass.
     let mut pass1_os = path.as_os_str().to_os_string();
     pass1_os.push(".pass1");
     let pass1_path = PathBuf::from(pass1_os);
     if pass1_path.is_file() {
-        let mut pass1 = PassConfig::default_for_shader(pass1_path);
-        pass1.scale_type_x = Some(ScaleType::Viewport);
-        pass1.scale_type_y = Some(ScaleType::Viewport);
-        pass1.scale_x = Some(1.0);
-        pass1.scale_y = Some(1.0);
-        passes.push(pass1);
+        passes.push(viewport_pass(pass1_path));
     }
 
     Ok(ShaderPreset {

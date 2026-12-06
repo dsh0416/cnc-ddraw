@@ -54,6 +54,8 @@ log=false                ; write diagnostic events to cnc-ddraw.log (or set CNC_
 
 Press **Alt+Enter** at any time to toggle between borderless fullscreen and windowed mode.
 
+At 1:1 the default presenter draws the original game pixels directly. When the viewport size differs from the game resolution, it uses the classic cnc-ddraw D3D9 filters. It interpolates palette colors bilinearly for 8-bit games and uses Catmull–Rom for RGB555, RGB565 and XRGB8888. A configured shader preset or standalone shader controls its own scaling.
+
 ## Implementation
 
 The Cargo workspace is organized into three crates:

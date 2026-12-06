@@ -10,11 +10,15 @@ use windows::Win32::Foundation::HWND;
 
 use crate::compat;
 use crate::config::{self, RendererBackend};
-use crate::surface::SurfaceSlot;
+use crate::surface::{PixelFormat, SurfaceSlot};
 use crate::window::{self, compute_viewport, OverlayWindow};
 use shader_glslp::FilterChain;
 
+mod scaling;
+#[cfg(test)]
+mod scaling_tests;
 mod upload;
+use scaling::DefaultScaler;
 use upload::FrameTextures;
 
 const SLOW_FRAME_THRESHOLD: Duration = Duration::from_millis(30);
@@ -104,6 +108,11 @@ fn create_present_pipeline(
     })
 }
 
+enum Scaler {
+    Builtin(DefaultScaler),
+    Custom(Box<FilterChain>),
+}
+
 pub struct Renderer {
     // Keep wgpu surface/device ahead of `overlay` so the swapchain drops before DestroyWindow.
     surface: wgpu::Surface<'static>,
@@ -113,9 +122,9 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     configured: bool,
     pipeline: wgpu::RenderPipeline,
-    filter_chain: Option<FilterChain>,
+    scaler: Scaler,
     frame: FrameTextures,
-    // Upload precedes swapchain acquisition, which can time out before Original is drawn.
+    // Upload can precede a timed-out acquire or a 1:1 frame that bypasses the scaler.
     original_dirty: bool,
     last_slow_log: Option<Instant>,
     slow_frames_since_log: u32,
@@ -190,12 +199,10 @@ impl Renderer {
         surface_cfg.present_mode = pick_present_mode(&caps, config::get().vsync);
 
         let shader_path = config::get().resolved_shader_path();
-        if shader_path.is_some() {
-            // RetroArch GLSL shaders output gamma-encoded colors; prefer a non-sRGB swapchain
-            // format when available so the final pass can write straight to the swapchain.
-            if let Some(&non_srgb) = caps.formats.iter().find(|f| !f.is_srgb()) {
-                surface_cfg.format = non_srgb;
-            }
+        // Both scalers interpolate game color values. A non-sRGB target can take
+        // their output directly without an extra transfer function in the shader.
+        if let Some(&non_srgb) = caps.formats.iter().find(|f| !f.is_srgb()) {
+            surface_cfg.format = non_srgb;
         }
 
         let filter_chain = match shader_path {
@@ -222,6 +229,10 @@ impl Renderer {
         };
 
         let pipeline = create_present_pipeline(&device, unpack_target_format);
+        let scaler = match filter_chain {
+            Some(chain) => Scaler::Custom(Box::new(chain)),
+            None => Scaler::Builtin(DefaultScaler::new(&device, surface_cfg.format)),
+        };
         if device_lost.load(Ordering::Relaxed) {
             return Err("GPU device lost during initialization".into());
         }
@@ -256,7 +267,7 @@ impl Renderer {
             config: surface_cfg,
             configured: false,
             pipeline,
-            filter_chain,
+            scaler,
             frame,
             original_dirty: true,
             last_slow_log: None,
@@ -302,7 +313,7 @@ impl Renderer {
         // Hold the primary surface mutex ONLY while validating, building the 1 KB LUT, and
         // staging pixels into wgpu's upload buffer (~20-30 us) so concurrent worker threads
         // calling Primary->Lock() are never stalled across swapchain acquire/present.
-        let (width, height) = {
+        let (width, height, format) = {
             let mut guard = primary.lock();
             let busy = if allow_current_thread_lock {
                 guard.locked_by_other_thread()
@@ -338,7 +349,7 @@ impl Renderer {
                 .frame
                 .upload(&self.device, &self.queue, &mut guard, &lut);
             on_uploaded();
-            (width, height)
+            (width, height, format)
         };
         let t_after_upload = trace.then(Instant::now);
 
@@ -398,33 +409,22 @@ impl Renderer {
         let view = output.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let viewport = compute_viewport(width, height, target_w, target_h, config::get().maintas);
-        if let Some(chain) = self.filter_chain.as_mut() {
-            if let Some(orig_view) =
-                chain.prepare_original_if_changed(&self.device, width, height, self.original_dirty)
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("DirectDraw unpack to Original"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: orig_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, bindings, &[]);
-                pass.draw(0..3, 0..1);
+        let (vx, vy, vw, vh) = viewport;
+        let direct = matches!(self.scaler, Scaler::Builtin(_)) && (vw, vh) == (width, height);
+        let unpack_target = match &mut self.scaler {
+            Scaler::Builtin(_) if direct => Some(&view),
+            Scaler::Builtin(scaler) => {
+                scaler.prepare_source(&self.device, width, height, self.original_dirty)
             }
-            chain.render(&self.device, &self.queue, &mut encoder, &view, viewport);
-        } else {
+            Scaler::Custom(chain) => {
+                chain.prepare_original_if_changed(&self.device, width, height, self.original_dirty)
+            }
+        };
+        if let Some(target) = unpack_target {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("DirectDraw present"),
+                label: Some("DirectDraw unpack"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: target,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -434,14 +434,28 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            let (vx, vy, vw, vh) = viewport;
-            pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+            if direct {
+                pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+            }
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, bindings, &[]);
             pass.draw(0..3, 0..1);
         }
+        if !direct {
+            match &mut self.scaler {
+                Scaler::Builtin(scaler) => scaler.render(
+                    &mut encoder,
+                    &view,
+                    viewport,
+                    format == PixelFormat::Indexed,
+                ),
+                Scaler::Custom(chain) => {
+                    chain.render(&self.device, &self.queue, &mut encoder, &view, viewport)
+                }
+            }
+            self.original_dirty = false;
+        }
         self.queue.submit([encoder.finish()]);
-        self.original_dirty = false;
         let t_after_submit = trace.then(Instant::now);
         output.present();
         if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) = (
