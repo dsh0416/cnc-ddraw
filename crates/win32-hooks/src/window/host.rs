@@ -9,13 +9,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_NOZORDER, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_CHILD,
     WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_TOPMOST, WS_EX_WINDOWEDGE,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WS_VISIBLE,
 };
 
 use crate::config::Config;
 use crate::win32::geometry::{adjust_window_rect_ex, is_window, monitor_info, window_rect};
 use crate::win32::hwnd::{
-    ex_style, set_window_long, set_window_placement, set_window_pos, style, window_placement,
-    SendHwnd,
+    ex_style, is_iconic, set_window_long, set_window_placement, set_window_pos, style,
+    window_placement, SendHwnd,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,19 +44,32 @@ impl HostWindow {
         logical_h: u32,
         cfg: &Config,
     ) -> Result<Self> {
+        Self::enter_with_saved_rect(hwnd, mode, logical_w, logical_h, cfg, None)
+    }
+
+    pub fn enter_with_saved_rect(
+        hwnd: HWND,
+        mode: PresentationMode,
+        logical_w: u32,
+        logical_h: u32,
+        cfg: &Config,
+        saved_windowed_rect: Option<RECT>,
+    ) -> Result<Self> {
         let orig_style = style(hwnd);
         if orig_style as u32 & WS_CHILD.0 != 0 {
             return Err(E_INVALIDARG.into());
         }
         let placement = window_placement(hwnd)?;
+        let saved_windowed_rect =
+            saved_windowed_rect.filter(|r| r.right > r.left && r.bottom > r.top);
         let mut host = Self {
             hwnd: SendHwnd(hwnd),
             placement,
             orig_style,
             orig_ex_style: ex_style(hwnd),
             mode,
-            saved_windowed_rect: None,
-            has_custom_window_rect: false,
+            saved_windowed_rect,
+            has_custom_window_rect: saved_windowed_rect.is_some(),
         };
         let result = match mode {
             PresentationMode::BorderlessFullscreen => host.apply_borderless_fullscreen(),
@@ -70,6 +84,10 @@ impl HostWindow {
 
     pub fn is_fullscreen(&self) -> bool {
         self.mode == PresentationMode::BorderlessFullscreen
+    }
+
+    pub fn saved_windowed_rect(&self) -> Option<RECT> {
+        self.saved_windowed_rect
     }
 
     pub fn toggle_mode(
@@ -98,16 +116,47 @@ impl HostWindow {
         Ok(self.mode)
     }
 
-    /// Updates windowed size when the game switches logical resolution and the user hasn't
-    /// configured a fixed size or manually resized/moved the window.
+    /// Keeps borderless fullscreen aligned with its monitor on mode switches, or updates
+    /// windowed size when the user hasn't configured a fixed size or manually resized/moved.
     pub fn on_logical_mode_changed(&mut self, logical_w: u32, logical_h: u32, cfg: &Config) {
-        if self.mode == PresentationMode::Windowed
-            && !self.has_custom_window_rect
-            && cfg.width == 0
-            && cfg.height == 0
-        {
-            let _ = self.apply_windowed(logical_w, logical_h, cfg);
+        match self.mode {
+            PresentationMode::BorderlessFullscreen => {
+                let _ = self.ensure_borderless_fullscreen();
+            }
+            PresentationMode::Windowed => {
+                if !self.has_custom_window_rect && cfg.width == 0 && cfg.height == 0 {
+                    let _ = self.apply_windowed(logical_w, logical_h, cfg);
+                }
+            }
         }
+    }
+
+    /// Re-applies borderless fullscreen style and monitor bounds if the host HWND drifted
+    /// (e.g. an unhooked resize or style change during a game mode transition).
+    pub fn ensure_borderless_fullscreen(&self) -> Result<()> {
+        if self.mode != PresentationMode::BorderlessFullscreen {
+            return Ok(());
+        }
+        let hwnd = self.hwnd.get();
+        if !is_window(hwnd) || is_iconic(hwnd) {
+            return Ok(());
+        }
+        let info = monitor_info(hwnd)?;
+        let stripped_ex = WS_EX_CLIENTEDGE.0
+            | WS_EX_WINDOWEDGE.0
+            | WS_EX_DLGMODALFRAME.0
+            | WS_EX_STATICEDGE.0
+            | WS_EX_TOPMOST.0;
+        let cur_style = style(hwnd) as u32;
+        let cur_ex_style = ex_style(hwnd) as u32;
+        let style_ok = cur_style & WS_OVERLAPPEDWINDOW.0 == 0
+            && cur_style & WS_POPUP.0 != 0
+            && cur_ex_style & stripped_ex == 0;
+        let rect_ok = window_rect(hwnd).is_ok_and(|rc| rc == info.rcMonitor);
+        if style_ok && rect_ok {
+            return Ok(());
+        }
+        self.apply_borderless_fullscreen()
     }
 
     fn apply_borderless_fullscreen(&self) -> Result<()> {
@@ -119,10 +168,11 @@ impl HostWindow {
             | WS_EX_DLGMODALFRAME.0
             | WS_EX_STATICEDGE.0
             | WS_EX_TOPMOST.0;
+        let visible = (style(hwnd) as u32) & WS_VISIBLE.0;
         set_window_long(
             hwnd,
             GWL_STYLE,
-            ((self.orig_style as u32 & !WS_OVERLAPPEDWINDOW.0) | WS_POPUP.0) as i32,
+            (((self.orig_style as u32 & !WS_OVERLAPPEDWINDOW.0) | WS_POPUP.0) | visible) as i32,
         )?;
         set_window_long(
             hwnd,
@@ -279,6 +329,121 @@ mod tests {
         let restored = window_rect(hwnd).unwrap();
         assert_eq!(restored, orig_rect);
 
+        destroy_window(hwnd);
+    }
+
+    #[test]
+    fn borderless_fullscreen_recovers_on_mode_change_after_external_resize() {
+        let hwnd = create_window_ex_w(
+            WS_EX_TOPMOST,
+            w!("STATIC"),
+            w!("cnc-ddraw-host-recover-test"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            100,
+            100,
+            640,
+            480,
+            None,
+            None,
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let mut host = HostWindow::enter(
+            hwnd,
+            PresentationMode::BorderlessFullscreen,
+            1024,
+            768,
+            &cfg,
+        )
+        .unwrap();
+        let monitor = monitor_info(hwnd).unwrap().rcMonitor;
+        assert_eq!(window_rect(hwnd).unwrap(), monitor);
+
+        // Simulate an unhooked resize + style change back to a smaller overlapped window.
+        set_window_long(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as i32).unwrap();
+        set_window_pos(
+            hwnd,
+            None,
+            120,
+            120,
+            800,
+            600,
+            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+        .unwrap();
+        assert_ne!(window_rect(hwnd).unwrap(), monitor);
+
+        host.on_logical_mode_changed(800, 600, &cfg);
+        assert_eq!(window_rect(hwnd).unwrap(), monitor);
+        let cur_style = style(hwnd) as u32;
+        assert_eq!(cur_style & WS_OVERLAPPEDWINDOW.0, 0);
+        assert_ne!(cur_style & WS_POPUP.0, 0);
+        assert_ne!(cur_style & WS_VISIBLE.0, 0);
+
+        host.restore().unwrap();
+        destroy_window(hwnd);
+    }
+
+    #[test]
+    fn enter_with_saved_rect_preserves_windowed_bounds_across_recreation() {
+        let hwnd = create_window_ex_w(
+            Default::default(),
+            w!("STATIC"),
+            w!("cnc-ddraw-host-saved-rect-test"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            100,
+            100,
+            640,
+            480,
+            None,
+            None,
+        )
+        .unwrap();
+        let cfg = Config {
+            windowed: true,
+            width: 800,
+            height: 600,
+            border: true,
+            resizable: true,
+            ..Config::default()
+        };
+        let mut host = HostWindow::enter(hwnd, PresentationMode::Windowed, 800, 600, &cfg).unwrap();
+        set_window_pos(
+            hwnd,
+            None,
+            180,
+            140,
+            720,
+            540,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+        .unwrap();
+        let custom_rect = window_rect(hwnd).unwrap();
+        assert_eq!(
+            host.toggle_mode(800, 600, &cfg).unwrap(),
+            PresentationMode::BorderlessFullscreen
+        );
+        let saved = host.saved_windowed_rect();
+        assert_eq!(saved, Some(custom_rect));
+        host.restore().unwrap();
+
+        let mut recreated = HostWindow::enter_with_saved_rect(
+            hwnd,
+            PresentationMode::BorderlessFullscreen,
+            800,
+            600,
+            &cfg,
+            saved,
+        )
+        .unwrap();
+        assert!(recreated.is_fullscreen());
+        assert_eq!(
+            recreated.toggle_mode(800, 600, &cfg).unwrap(),
+            PresentationMode::Windowed
+        );
+        assert_eq!(window_rect(hwnd).unwrap(), custom_rect);
+
+        recreated.restore().unwrap();
         destroy_window(hwnd);
     }
 }

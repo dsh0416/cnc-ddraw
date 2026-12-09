@@ -11,9 +11,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetParent, GetWindow, GetWindowLongW,
     GetWindowPlacement, GetWindowThreadProcessId, IsChild, IsIconic, IsWindowUnicode,
     IsWindowVisible, KillTimer, PostMessageA, PostMessageW, RegisterClassW, SetTimer,
-    SetWindowLongPtrW, SetWindowLongW, SetWindowPlacement, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE,
-    GW_CHILD, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, SET_WINDOW_POS_FLAGS, WINDOWPLACEMENT,
-    WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WNDCLASSW,
+    SetWindowPlacement, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, GW_CHILD, GW_HWNDNEXT,
+    GW_HWNDPREV, GW_OWNER, SET_WINDOW_POS_FLAGS, WINDOWPLACEMENT, WINDOW_EX_STYLE,
+    WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WNDCLASSW,
 };
 
 use super::original;
@@ -81,7 +81,7 @@ pub(crate) fn set_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, value: i
     // SAFETY: Clearing last error distinguishes a genuine 0 previous value from failure.
     unsafe {
         SetLastError(ERROR_SUCCESS);
-        if SetWindowLongW(hwnd, index, value) == 0 {
+        if original::SetWindowLongW(hwnd, index.0, value) == 0 {
             let error = GetLastError();
             if error != ERROR_SUCCESS {
                 return Err(error.to_hresult().into());
@@ -137,7 +137,7 @@ pub(crate) fn owner(hwnd: HWND) -> Option<HWND> {
 pub(crate) fn set_popup_owner(popup: HWND, owner: HWND) {
     // SAFETY: For a top-level popup GWLP_HWNDPARENT sets its owner. Both arguments are HWNDs.
     unsafe {
-        SetWindowLongPtrW(popup, GWLP_HWNDPARENT, owner.0 as _);
+        let _ = original::SetWindowLongW(popup, GWLP_HWNDPARENT.0, owner.0 as i32);
     }
 }
 
@@ -238,18 +238,6 @@ pub(crate) fn bring_window_to_top(hwnd: HWND) -> bool {
 pub(crate) fn set_foreground_window(hwnd: HWND) -> bool {
     // SAFETY: SetForegroundWindow validates the HWND internally.
     unsafe { original::SetForegroundWindow(hwnd).as_bool() }
-}
-
-pub(crate) fn move_window(
-    hwnd: HWND,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    repaint: bool,
-) -> bool {
-    // SAFETY: MoveWindow validates the HWND internally.
-    unsafe { original::MoveWindow(hwnd, x, y, width, height, repaint.into()).as_bool() }
 }
 
 pub(crate) fn destroy_window(hwnd: HWND) {

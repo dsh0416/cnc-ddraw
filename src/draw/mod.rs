@@ -23,13 +23,13 @@ use windows::Win32::Graphics::Gdi::{HDC, HMONITOR, PALETTEENTRY};
 use crate::ffi::{descriptor, ptr as ffi_ptr};
 use crate::win32::geometry::monitor_refresh_hz;
 use crate::win32::AtomicHwnd;
-use crate::window::{self, HostWindow, PresentationMode};
+use crate::window::{self, HostWindow};
 use crate::{clipper, compat, config, palette, surface};
 
 use display::{
     build_driver_caps, fill_device_identifier, fill_device_identifier2, make_hwnd,
-    mode_description, set_active_display, WindowTransitionGuard, DEFAULT_MODE,
-    VIRTUAL_VIDMEM_BYTES,
+    mode_description, preferred_presentation_mode, set_active_display, WindowTransitionGuard,
+    DEFAULT_MODE, VIRTUAL_VIDMEM_BYTES,
 };
 
 const ALREADY_INITIALIZED: HRESULT = HRESULT(0x8876_0005_u32 as i32);
@@ -550,12 +550,15 @@ impl IDirectDraw_Impl for Draw_Impl {
         }
         if manage_window {
             let cfg = config::get();
-            let initial_mode = if cfg.windowed {
-                PresentationMode::Windowed
-            } else {
-                PresentationMode::BorderlessFullscreen
-            };
-            let host = HostWindow::enter(hwnd, initial_mode, display.width, display.height, cfg)?;
+            let (initial_mode, saved_rect) = preferred_presentation_mode(cfg);
+            let host = HostWindow::enter_with_saved_rect(
+                hwnd,
+                initial_mode,
+                display.width,
+                display.height,
+                cfg,
+                saved_rect,
+            )?;
             display.set_host(Some(host));
         }
         self.exclusive.store(exclusive, Ordering::Release);
@@ -596,12 +599,9 @@ impl IDirectDraw_Impl for Draw_Impl {
         let mut display = self.display.lock();
         if self.exclusive.load(Ordering::Acquire) && !hwnd.is_invalid() {
             if self.manage_window.load(Ordering::Acquire) && display.presentation.host.is_none() {
-                let mode = if cfg.windowed {
-                    PresentationMode::Windowed
-                } else {
-                    PresentationMode::BorderlessFullscreen
-                };
-                let host = HostWindow::enter(hwnd, mode, width, height, cfg)?;
+                let (mode, saved_rect) = preferred_presentation_mode(cfg);
+                let host =
+                    HostWindow::enter_with_saved_rect(hwnd, mode, width, height, cfg, saved_rect)?;
                 display.set_host(Some(host));
             } else if let Some(host) = display.presentation.host.as_mut() {
                 host.on_logical_mode_changed(width, height, cfg);

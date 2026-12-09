@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use windows::core::{Error, Result, Weak as ComWeak, GUID};
-use windows::Win32::Foundation::{E_FAIL, HWND};
+use windows::Win32::Foundation::{E_FAIL, HWND, RECT};
 use windows::Win32::Graphics::DirectDraw::*;
 use windows::Win32::Graphics::Gdi::HDC;
 
@@ -26,6 +26,43 @@ static FULLSCREEN_COUNT: AtomicUsize = AtomicUsize::new(0);
 const FLUSH_MAX_DEFER: Duration = Duration::from_millis(16);
 
 static ACTIVE_DISPLAY: Mutex<Weak<DisplayShared>> = Mutex::new(Weak::new());
+
+#[derive(Clone, Copy, Default)]
+struct PresentationPreference {
+    mode: Option<PresentationMode>,
+    saved_windowed_rect: Option<RECT>,
+}
+
+static PRESENTATION_PREF: Mutex<PresentationPreference> = Mutex::new(PresentationPreference {
+    mode: None,
+    saved_windowed_rect: None,
+});
+
+pub(super) fn preferred_presentation_mode(
+    cfg: &config::Config,
+) -> (PresentationMode, Option<RECT>) {
+    let pref = *PRESENTATION_PREF.lock().unwrap_or_else(|e| e.into_inner());
+    let mode = pref.mode.unwrap_or(if cfg.windowed {
+        PresentationMode::Windowed
+    } else {
+        PresentationMode::BorderlessFullscreen
+    });
+    (mode, pref.saved_windowed_rect)
+}
+
+fn record_presentation_preference(mode: PresentationMode, saved_windowed_rect: Option<RECT>) {
+    let mut pref = PRESENTATION_PREF.lock().unwrap_or_else(|e| e.into_inner());
+    pref.mode = Some(mode);
+    if let Some(rc) = saved_windowed_rect {
+        pref.saved_windowed_rect = Some(rc);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn reset_presentation_preference_for_test() {
+    *PRESENTATION_PREF.lock().unwrap_or_else(|e| e.into_inner()) =
+        PresentationPreference::default();
+}
 
 struct DrawHostCallbacks;
 
@@ -104,6 +141,7 @@ pub fn toggle_fullscreen_hotkey() {
     if let Some(host) = d.presentation.host.as_mut() {
         let was_fs = host.is_fullscreen();
         if let Ok(new_mode) = host.toggle_mode(lw, lh, cfg) {
+            record_presentation_preference(new_mode, host.saved_windowed_rect());
             let now_fs = new_mode == PresentationMode::BorderlessFullscreen;
             if !was_fs && now_fs {
                 FULLSCREEN_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -125,6 +163,9 @@ pub fn on_host_window_changed() {
     let Some(mut d) = display.try_lock() else {
         return;
     };
+    if let Some(host) = d.presentation.host.as_ref() {
+        let _ = host.ensure_borderless_fullscreen();
+    }
     if let Some(renderer) = d.presentation.renderer.as_mut() {
         renderer.sync_overlay();
     }
@@ -612,4 +653,51 @@ pub(super) fn fill_device_identifier2() -> DDDEVICEIDENTIFIER2 {
 
 pub(super) fn make_hwnd(hwnd: HWND) -> SendHwnd {
     SendHwnd(hwnd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presentation_preference_overrides_ini_default_and_preserves_windowed_rect() {
+        reset_presentation_preference_for_test();
+        let windowed_cfg = config::Config {
+            windowed: true,
+            ..config::Config::default()
+        };
+        let fullscreen_cfg = config::Config {
+            windowed: false,
+            ..config::Config::default()
+        };
+
+        assert_eq!(
+            preferred_presentation_mode(&windowed_cfg),
+            (PresentationMode::Windowed, None)
+        );
+        assert_eq!(
+            preferred_presentation_mode(&fullscreen_cfg),
+            (PresentationMode::BorderlessFullscreen, None)
+        );
+
+        let rect = RECT {
+            left: 120,
+            top: 80,
+            right: 920,
+            bottom: 680,
+        };
+        record_presentation_preference(PresentationMode::BorderlessFullscreen, Some(rect));
+        assert_eq!(
+            preferred_presentation_mode(&windowed_cfg),
+            (PresentationMode::BorderlessFullscreen, Some(rect))
+        );
+
+        record_presentation_preference(PresentationMode::Windowed, None);
+        assert_eq!(
+            preferred_presentation_mode(&fullscreen_cfg),
+            (PresentationMode::Windowed, Some(rect))
+        );
+
+        reset_presentation_preference_for_test();
+    }
 }

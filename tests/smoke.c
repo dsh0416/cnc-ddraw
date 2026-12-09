@@ -34,6 +34,10 @@ typedef BOOL (WINAPI *ScreenToClientFn)(HWND, LPPOINT);
 typedef BOOL (WINAPI *GetCursorPosFn)(LPPOINT);
 typedef BOOL (WINAPI *SetCursorPosFn)(int, int);
 typedef HWND (WINAPI *WindowFromPointFn)(POINT);
+typedef BOOL (WINAPI *SetWindowPosFn)(HWND, HWND, int, int, int, int, UINT);
+typedef BOOL (WINAPI *MoveWindowFn)(HWND, int, int, int, int, BOOL);
+typedef LONG (WINAPI *SetWindowLongAFn)(HWND, int, LONG);
+typedef LONG (WINAPI *SetWindowLongWFn)(HWND, int, LONG);
 
 static HRESULT WINAPI count_modes_cb(DDSURFACEDESC2 *desc, void *ctx) {
     unsigned *count = (unsigned *)ctx;
@@ -568,6 +572,10 @@ static int exercise_client_origin(IDirectDraw *draw) {
     const GetCursorPosFn initial_get_cursor_pos = GetCursorPos;
     const SetCursorPosFn initial_set_cursor_pos = SetCursorPos;
     const WindowFromPointFn initial_window_from_point = WindowFromPoint;
+    const SetWindowPosFn initial_set_window_pos = SetWindowPos;
+    const MoveWindowFn initial_move_window = MoveWindow;
+    const SetWindowLongAFn initial_set_window_long_a = SetWindowLongA;
+    const SetWindowLongWFn initial_set_window_long_w = SetWindowLongW;
     const POINT zero = {0, 0};
     POINT physical = {0, 0};
     POINT point = {0, 0};
@@ -575,7 +583,11 @@ static int exercise_client_origin(IDirectDraw *draw) {
     POINT saved_cursor = {0, 0};
     RECT menu_rect;
     RECT client_rect;
+    LONG initial_style;
+    LONG initial_ex_style;
     REQUIRE(window);
+    initial_style = GetWindowLongW(window, GWL_STYLE);
+    initial_ex_style = GetWindowLongW(window, GWL_EXSTYLE);
     menu = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD, 32, 48, 200, 100, window, NULL,
                            GetModuleHandleW(NULL), NULL);
     REQUIRE(menu);
@@ -599,9 +611,23 @@ static int exercise_client_origin(IDirectDraw *draw) {
     REQUIRE(GetCursorPos != initial_get_cursor_pos);
     REQUIRE(SetCursorPos != initial_set_cursor_pos);
     REQUIRE(WindowFromPoint != initial_window_from_point);
+    REQUIRE(SetWindowPos != initial_set_window_pos);
+    REQUIRE(MoveWindow != initial_move_window);
+    REQUIRE(SetWindowLongA != initial_set_window_long_a);
+    REQUIRE(SetWindowLongW != initial_set_window_long_w);
     CHECK(IDirectDraw_SetDisplayMode(draw, 640, 480, 16));
     REQUIRE(GetWindowRect(menu, &menu_rect) && EqualRect(&menu_rect, &logical_menu));
     REQUIRE(GetClientRect(window, &client_rect) && EqualRect(&client_rect, &logical_client));
+
+    // Bound window resize/restyle calls must be ignored while scaling is active.
+    REQUIRE(SetWindowPos(window, HWND_TOP, 10, 20, 200, 150, SWP_NOACTIVATE));
+    REQUIRE(MoveWindow(window, 30, 40, 200, 150, FALSE));
+    REQUIRE(SetWindowLongA(window, GWL_STYLE, WS_OVERLAPPEDWINDOW) == initial_style);
+    REQUIRE(SetWindowLongW(window, GWL_EXSTYLE, WS_EX_TOPMOST | WS_EX_WINDOWEDGE) == initial_ex_style);
+    point = zero;
+    REQUIRE(MapWindowPoints(window, NULL, &point, 1) && point.x == physical.x && point.y == physical.y);
+    REQUIRE(GetWindowLongW(window, GWL_STYLE) == initial_style);
+    REQUIRE(GetWindowLongW(window, GWL_EXSTYLE) == initial_ex_style);
 
     // ToolTipManager queries GetCursorPos followed by ScreenToClient; both must stay in logical space.
     point.x = 500;
@@ -633,6 +659,10 @@ static int exercise_client_origin(IDirectDraw *draw) {
     point.y = physical_menu.top + 30;
     REQUIRE(ScreenToClient(menu, &point) && point.x == 20 && point.y == 30);
     REQUIRE(GetWindowRect(menu, &menu_rect) && EqualRect(&menu_rect, &physical_menu));
+    REQUIRE(MoveWindow(window, physical.x + 12, physical.y + 8, 640, 480, FALSE));
+    point = zero;
+    REQUIRE(MapWindowPoints(window, NULL, &point, 1)
+            && point.x == physical.x + 12 && point.y == physical.y + 8);
     REQUIRE(IDirectDraw_Release(draw) == 0);
     DestroyWindow(window);
     puts("Yuri's Revenge client origin smoke test passed");
@@ -698,6 +728,35 @@ int main(int argc, char **argv) {
         REQUIRE(EqualRect(&monitor.rcMonitor, &fullscreen));
         REQUIRE(exercise(draw, 16) == 0);
         REQUIRE(cached_client_rect(window, &client) && EqualRect(&client, &logical_client));
+
+        // Alt+Enter presentation mode must persist across RestoreDisplayMode and Draw recreation.
+        {
+            IsWindowedFn is_windowed = (IsWindowedFn)GetProcAddress(dll, "DDIsWindowed");
+            IDirectDraw *recreated = NULL;
+            RECT after_recreate;
+            REQUIRE(is_windowed && is_windowed() == FALSE);
+            SendMessageW(window, WM_SYSKEYDOWN, VK_RETURN, (LPARAM)(1 << 29));
+            REQUIRE(is_windowed() == TRUE);
+            CHECK(IDirectDraw_RestoreDisplayMode(draw));
+            REQUIRE(IDirectDraw_Release(draw) == 0);
+            draw = NULL;
+            CHECK(create(NULL, &recreated, NULL));
+            CHECK(IDirectDraw_SetCooperativeLevel(recreated, window, DDSCL_FULLSCREEN | DDSCL_EXCLUSIVE));
+            CHECK(IDirectDraw_SetDisplayMode(recreated, 800, 600, 16));
+            REQUIRE(is_windowed() == TRUE);
+            SendMessageW(window, WM_SYSKEYDOWN, VK_RETURN, (LPARAM)(1 << 29));
+            REQUIRE(is_windowed() == FALSE);
+            CHECK(IDirectDraw_RestoreDisplayMode(recreated));
+            REQUIRE(IDirectDraw_Release(recreated) == 0);
+            CHECK(create(NULL, &draw, NULL));
+            CHECK(IDirectDraw_SetCooperativeLevel(draw, window, DDSCL_FULLSCREEN | DDSCL_EXCLUSIVE));
+            REQUIRE(is_windowed() == FALSE);
+            REQUIRE(GetWindowRect(window, &after_recreate));
+            REQUIRE(EqualRect(&monitor.rcMonitor, &after_recreate));
+            CHECK(IDirectDraw_SetDisplayMode(draw, 800, 600, 16));
+            REQUIRE(is_windowed() == FALSE);
+        }
+
         CHECK(IDirectDraw_SetCooperativeLevel(draw, window, DDSCL_NORMAL));
         REQUIRE(GetWindowLongW(window, GWL_STYLE) == old_style);
         REQUIRE(GetWindowRect(window, &restored) && EqualRect(&old_rect, &restored));

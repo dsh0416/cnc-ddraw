@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BITSPIXEL, HORZRES, LOGPIXELSX, LOGPIXELSY, VERTRES};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_TOP, HWND_TOPMOST, MSG, SET_WINDOW_POS_FLAGS, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    GWL_EXSTYLE, GWL_STYLE, HWND_TOP, HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CANCELMODE,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL,
     WM_MOVE, WM_MOVING, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
@@ -20,8 +20,8 @@ use crate::win32::geometry::{
     set_cursor_pos, window_rect,
 };
 use crate::win32::hwnd::{
-    bring_window_to_top, desktop_window, enum_thread_windows, foreground_window, is_child,
-    is_iconic, is_visible, kill_timer, move_window, post_message, set_foreground_window,
+    bring_window_to_top, desktop_window, enum_thread_windows, ex_style, foreground_window,
+    is_child, is_iconic, is_visible, kill_timer, post_message, set_foreground_window,
     set_window_pos, style,
 };
 
@@ -255,7 +255,8 @@ pub(super) fn virtual_window_from_point(point: POINT) -> Option<HWND> {
     Some(hit_test_logical_child(bound, point.x, point.y).unwrap_or(bound))
 }
 
-pub(super) fn handle_set_window_pos(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_set_window_pos_with(
     hwnd: HWND,
     mut insert_after: HWND,
     mut x: i32,
@@ -263,6 +264,7 @@ pub(super) fn handle_set_window_pos(
     cx: i32,
     cy: i32,
     flags: u32,
+    physical: impl FnOnce(HWND, HWND, i32, i32, i32, i32, u32) -> bool,
 ) -> bool {
     if is_scaling_active() && bound_hwnd() == Some(hwnd) {
         return true;
@@ -280,16 +282,7 @@ pub(super) fn handle_set_window_pos(
             }
         }
     }
-    let ok = set_window_pos(
-        hwnd,
-        Some(insert_after),
-        x,
-        y,
-        cx,
-        cy,
-        SET_WINDOW_POS_FLAGS(flags),
-    )
-    .is_ok();
+    let ok = physical(hwnd, insert_after, x, y, cx, cy, flags);
     if let Some((bound, _, _, _)) = mode {
         if !is_present_hwnd(hwnd) && is_related_dialog_window(bound, hwnd) {
             ensure_present_on_top_if_active(bound);
@@ -324,13 +317,14 @@ pub(super) fn handle_set_foreground_window(hwnd: HWND) -> bool {
     set_foreground_window(hwnd)
 }
 
-pub(super) fn handle_move_window(
+pub(super) fn handle_move_window_with(
     hwnd: HWND,
     mut x: i32,
     mut y: i32,
     width: i32,
     height: i32,
     repaint: bool,
+    physical: impl FnOnce(HWND, i32, i32, i32, i32, bool) -> bool,
 ) -> bool {
     if is_scaling_active() && bound_hwnd() == Some(hwnd) {
         return true;
@@ -343,7 +337,19 @@ pub(super) fn handle_move_window(
             }
         }
     }
-    move_window(hwnd, x, y, width, height, repaint)
+    physical(hwnd, x, y, width, height, repaint)
+}
+
+pub(super) fn blocked_window_long(hwnd: HWND, index: i32) -> Option<i32> {
+    if is_scaling_active() && bound_hwnd() == Some(hwnd) {
+        if index == GWL_STYLE.0 {
+            return Some(style(hwnd));
+        }
+        if index == GWL_EXSTYLE.0 {
+            return Some(ex_style(hwnd));
+        }
+    }
+    None
 }
 
 pub(super) fn virtual_device_caps(index: i32) -> Option<i32> {

@@ -12,9 +12,8 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CallWindowProcA, CallWindowProcW, GetWindowLongA, GetWindowLongW,
-    SetWindowLongA, SetWindowLongW, SetWindowsHookExW, UnhookWindowsHookEx,
-    CB_GETDROPPEDCONTROLRECT, DLGPROC, DLGTEMPLATE, GWLP_WNDPROC, HHOOK, MSG, RT_DIALOG,
-    WH_GETMESSAGE, WNDPROC,
+    SetWindowsHookExW, UnhookWindowsHookEx, CB_GETDROPPEDCONTROLRECT, DLGPROC, DLGTEMPLATE,
+    GWLP_WNDPROC, HHOOK, MSG, RT_DIALOG, WH_GETMESSAGE, WNDPROC,
 };
 
 use crate::win32::geometry::is_window;
@@ -209,7 +208,33 @@ pub(crate) unsafe extern "system" fn SetWindowPos(
     cy: i32,
     flags: u32,
 ) -> BOOL {
-    BOOL::from(hook_logic::handle_set_window_pos(
+    // SAFETY: The original trampoline takes the same Win32 arguments.
+    unsafe {
+        set_window_pos_or(
+            hwnd,
+            insert_after,
+            x,
+            y,
+            cx,
+            cy,
+            flags,
+            original::SetWindowPos,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn set_window_pos_or(
+    hwnd: HWND,
+    insert_after: HWND,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+    physical: unsafe extern "system" fn(HWND, HWND, i32, i32, i32, i32, u32) -> BOOL,
+) -> BOOL {
+    BOOL::from(hook_logic::handle_set_window_pos_with(
         hwnd,
         insert_after,
         x,
@@ -217,6 +242,10 @@ pub(crate) unsafe extern "system" fn SetWindowPos(
         cx,
         cy,
         flags,
+        |hwnd, insert_after, x, y, cx, cy, flags| {
+            // SAFETY: Forwarding validated ABI arguments to Win32 SetWindowPos.
+            unsafe { physical(hwnd, insert_after, x, y, cx, cy, flags).as_bool() }
+        },
     ))
 }
 
@@ -236,14 +265,54 @@ pub(crate) unsafe extern "system" fn MoveWindow(
     height: i32,
     repaint: BOOL,
 ) -> BOOL {
-    BOOL::from(hook_logic::handle_move_window(
+    // SAFETY: The original trampoline takes the same Win32 arguments.
+    unsafe { move_window_or(hwnd, x, y, width, height, repaint, original::MoveWindow) }
+}
+
+pub(crate) unsafe fn move_window_or(
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    repaint: BOOL,
+    physical: unsafe extern "system" fn(HWND, i32, i32, i32, i32, BOOL) -> BOOL,
+) -> BOOL {
+    BOOL::from(hook_logic::handle_move_window_with(
         hwnd,
         x,
         y,
         width,
         height,
         repaint.as_bool(),
+        |hwnd, x, y, width, height, repaint| {
+            // SAFETY: Forwarding validated ABI arguments to Win32 MoveWindow.
+            unsafe { physical(hwnd, x, y, width, height, BOOL::from(repaint)).as_bool() }
+        },
     ))
+}
+
+pub(crate) unsafe extern "system" fn SetWindowLongA(hwnd: HWND, index: i32, new_long: i32) -> i32 {
+    // SAFETY: The original trampoline takes the same Win32 arguments.
+    unsafe { set_window_long_or(hwnd, index, new_long, original::SetWindowLongA) }
+}
+
+pub(crate) unsafe extern "system" fn SetWindowLongW(hwnd: HWND, index: i32, new_long: i32) -> i32 {
+    // SAFETY: The original trampoline takes the same Win32 arguments.
+    unsafe { set_window_long_or(hwnd, index, new_long, original::SetWindowLongW) }
+}
+
+pub(crate) unsafe fn set_window_long_or(
+    hwnd: HWND,
+    index: i32,
+    new_long: i32,
+    physical: unsafe extern "system" fn(HWND, i32, i32) -> i32,
+) -> i32 {
+    if let Some(prev) = hook_logic::blocked_window_long(hwnd, index) {
+        return prev;
+    }
+    // SAFETY: Forwarding unchanged ABI arguments to Win32 SetWindowLongA/W.
+    unsafe { physical(hwnd, index, new_long) }
 }
 
 pub(crate) unsafe extern "system" fn GetDeviceCaps(hdc: HDC, index: i32) -> i32 {
@@ -548,13 +617,13 @@ pub(crate) fn install_subclass(hwnd: HWND) {
             if cur == new_proc || cur == 0 {
                 return;
             }
-            SetWindowLongW(hwnd, GWLP_WNDPROC, new_proc)
+            original::SetWindowLongW(hwnd, GWLP_WNDPROC.0, new_proc)
         } else {
             let cur = GetWindowLongA(hwnd, GWLP_WNDPROC);
             if cur == new_proc || cur == 0 {
                 return;
             }
-            SetWindowLongA(hwnd, GWLP_WNDPROC, new_proc)
+            original::SetWindowLongA(hwnd, GWLP_WNDPROC.0, new_proc)
         }
     };
     if prev != 0 {
@@ -583,10 +652,10 @@ pub(crate) fn uninstall_subclass() {
     unsafe {
         if SUBCLASSED_UNICODE.load(Ordering::Relaxed) {
             if GetWindowLongW(hwnd, GWLP_WNDPROC) == our_proc {
-                let _ = SetWindowLongW(hwnd, GWLP_WNDPROC, prev as i32);
+                let _ = original::SetWindowLongW(hwnd, GWLP_WNDPROC.0, prev as i32);
             }
         } else if GetWindowLongA(hwnd, GWLP_WNDPROC) == our_proc {
-            let _ = SetWindowLongA(hwnd, GWLP_WNDPROC, prev as i32);
+            let _ = original::SetWindowLongA(hwnd, GWLP_WNDPROC.0, prev as i32);
         }
     }
 }

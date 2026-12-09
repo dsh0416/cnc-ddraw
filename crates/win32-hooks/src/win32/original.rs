@@ -51,6 +51,10 @@ static GAME_GET_CLIENT_RECT: OnceLock<GetClientRect::Proc> = OnceLock::new();
 static GAME_GET_CURSOR_POS: OnceLock<GetCursorPos::Proc> = OnceLock::new();
 static GAME_SET_CURSOR_POS: OnceLock<SetCursorPos::Proc> = OnceLock::new();
 static GAME_WINDOW_FROM_POINT: OnceLock<WindowFromPoint::Proc> = OnceLock::new();
+static GAME_SET_WINDOW_POS: OnceLock<SetWindowPos::Proc> = OnceLock::new();
+static GAME_MOVE_WINDOW: OnceLock<MoveWindow::Proc> = OnceLock::new();
+static GAME_SET_WINDOW_LONG_A: OnceLock<SetWindowLongA::Proc> = OnceLock::new();
+static GAME_SET_WINDOW_LONG_W: OnceLock<SetWindowLongW::Proc> = OnceLock::new();
 
 fn install_game_geometry_imports(module: HMODULE) {
     let exe = std::env::current_exe().ok();
@@ -111,6 +115,30 @@ fn install_game_geometry_imports(module: HMODULE) {
             c"WindowFromPoint",
             &GAME_WINDOW_FROM_POINT,
             game_window_from_point as WindowFromPoint::Proc,
+        );
+        install_game_geometry_import(
+            module,
+            c"SetWindowPos",
+            &GAME_SET_WINDOW_POS,
+            game_set_window_pos as SetWindowPos::Proc,
+        );
+        install_game_geometry_import(
+            module,
+            c"MoveWindow",
+            &GAME_MOVE_WINDOW,
+            game_move_window as MoveWindow::Proc,
+        );
+        install_game_geometry_import(
+            module,
+            c"SetWindowLongA",
+            &GAME_SET_WINDOW_LONG_A,
+            game_set_window_long_a as SetWindowLongA::Proc,
+        );
+        install_game_geometry_import(
+            module,
+            c"SetWindowLongW",
+            &GAME_SET_WINDOW_LONG_W,
+            game_set_window_long_w as SetWindowLongW::Proc,
         );
     }
 }
@@ -201,6 +229,53 @@ unsafe extern "system" fn game_window_from_point(point: POINT) -> HWND {
         .expect("published before replacing the import");
     // SAFETY: The original import and this callback have the same Win32 ABI.
     unsafe { hooks::window_from_point_or(point, physical) }
+}
+
+unsafe extern "system" fn game_set_window_pos(
+    hwnd: HWND,
+    insert_after: HWND,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> BOOL {
+    let physical = *GAME_SET_WINDOW_POS
+        .get()
+        .expect("published before replacing the import");
+    // SAFETY: The original import and this callback have the same Win32 ABI.
+    unsafe { hooks::set_window_pos_or(hwnd, insert_after, x, y, cx, cy, flags, physical) }
+}
+
+unsafe extern "system" fn game_move_window(
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    repaint: BOOL,
+) -> BOOL {
+    let physical = *GAME_MOVE_WINDOW
+        .get()
+        .expect("published before replacing the import");
+    // SAFETY: The original import and this callback have the same Win32 ABI.
+    unsafe { hooks::move_window_or(hwnd, x, y, width, height, repaint, physical) }
+}
+
+unsafe extern "system" fn game_set_window_long_a(hwnd: HWND, index: i32, new_long: i32) -> i32 {
+    let physical = *GAME_SET_WINDOW_LONG_A
+        .get()
+        .expect("published before replacing the import");
+    // SAFETY: The original import and this callback have the same Win32 ABI.
+    unsafe { hooks::set_window_long_or(hwnd, index, new_long, physical) }
+}
+
+unsafe extern "system" fn game_set_window_long_w(hwnd: HWND, index: i32, new_long: i32) -> i32 {
+    let physical = *GAME_SET_WINDOW_LONG_W
+        .get()
+        .expect("published before replacing the import");
+    // SAFETY: The original import and this callback have the same Win32 ABI.
+    unsafe { hooks::set_window_long_or(hwnd, index, new_long, physical) }
 }
 
 fn module_image(module: HMODULE) -> Result<Range<usize>> {
@@ -467,6 +542,8 @@ win32_hooks! {
     "user32" BringWindowToTop(hwnd: HWND) -> BOOL;
     "user32" SetForegroundWindow(hwnd: HWND) -> BOOL;
     "user32" MoveWindow(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, repaint: BOOL) -> BOOL;
+    "user32" SetWindowLongA(hwnd: HWND, index: i32, new_long: i32) -> i32;
+    "user32" SetWindowLongW(hwnd: HWND, index: i32, new_long: i32) -> i32;
     "gdi32" GetDeviceCaps(hdc: HDC, index: i32) -> i32;
     "user32" SendMessageA(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
     "user32" SendMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
