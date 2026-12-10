@@ -1,4 +1,4 @@
-//! Finds and redirects named USER32 imports in the game executable.
+//! Finds and redirects named Win32 DLL imports in the game executable.
 
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,15 +23,19 @@ pub(super) struct Slot {
     original: usize,
 }
 
-pub(super) fn find(module: HMODULE, name: &CStr) -> Result<Option<Slot>> {
+pub(super) fn find(module: HMODULE, dll: &CStr, name: &CStr) -> Result<Option<Slot>> {
     if module != current_module_handle()? {
         return Err(E_INVALIDARG.into());
     }
     let info = module_info(module)?;
-    Ok(find_slot(&info, name.to_bytes_with_nul()))
+    Ok(find_slot(
+        &info,
+        dll.to_bytes_with_nul(),
+        name.to_bytes_with_nul(),
+    ))
 }
 
-fn find_slot(info: &MODULEINFO, name: &[u8]) -> Option<Slot> {
+fn find_slot(info: &MODULEINFO, dll: &[u8], name: &[u8]) -> Option<Slot> {
     let imports = image_directory(info, IMAGE_DIRECTORY_ENTRY_IMPORT)?;
     let bytes = read_image(
         info,
@@ -45,7 +49,6 @@ fn find_slot(info: &MODULEINFO, name: &[u8]) -> Option<Slot> {
         .iter()
         .take_while(|descriptor| !descriptor.is_null())
         .filter(|descriptor| {
-            let dll = b"user32.dll\0";
             read_image(info, descriptor.name.get(LE), dll.len())
                 .is_some_and(|bytes| bytes.eq_ignore_ascii_case(dll))
         })

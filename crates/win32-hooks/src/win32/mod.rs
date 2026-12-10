@@ -112,11 +112,6 @@ pub(crate) fn system_dpi() -> u32 {
     }
 }
 
-pub(crate) fn system_metrics(index: i32) -> i32 {
-    // SAFETY: GetSystemMetrics accepts any integer metric index and returns 0 if invalid.
-    unsafe { original::GetSystemMetrics(index) }
-}
-
 pub(crate) fn device_caps(hdc: HDC, index: i32) -> i32 {
     // SAFETY: GetDeviceCaps validates the HDC and metric index internally.
     unsafe { original::GetDeviceCaps(hdc, index) }

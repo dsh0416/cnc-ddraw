@@ -12,6 +12,7 @@ pub mod input;
 #[allow(unsafe_code)]
 pub(crate) mod movie;
 pub mod overlay;
+pub mod session;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -23,6 +24,11 @@ use crate::win32::hwnd::{kill_timer, post_message_w, set_timer};
 use crate::win32::{current_thread_id, AtomicHwnd};
 pub use host::{HostWindow, PresentationMode};
 pub use overlay::OverlayWindow;
+pub use session::{
+    acquire_window, ensure_borderless_fullscreen, has_host_window, is_fullscreen_active,
+    notify_logical_mode, on_display_mode_changed, on_restore_display_mode, release_window,
+    toggle_fullscreen,
+};
 
 /// Callbacks supplied by the display owner (e.g. DirectDraw) so `win32-hooks` has no
 /// reverse dependency on the presentation layer.
@@ -44,6 +50,8 @@ pub(crate) fn host_callbacks() -> Option<&'static dyn HostCallbacks> {
 }
 
 pub(crate) const WM_APP_FLUSH: u32 = 0x8000 + 0x4321;
+pub(crate) const WM_APP_LOGICAL_SIZE: u32 = 0x8000 + 0x4322;
+pub(crate) const WM_APP_LOGICAL_DISPLAYCHANGE: u32 = 0x8000 + 0x4323;
 pub(crate) const FLUSH_TIMER_ID: usize = 0x434E_4344;
 
 static NEXT_BIND_ID: AtomicUsize = AtomicUsize::new(1);
@@ -135,11 +143,14 @@ pub(crate) fn is_present_hwnd(hwnd: HWND) -> bool {
     PRESENT_HWND.matches(hwnd)
 }
 
-pub fn bind_window(hwnd: HWND, scaling_active: bool) -> usize {
+pub(crate) fn next_bind_id() -> usize {
+    NEXT_BIND_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn bind_window_with_id(id: usize, hwnd: HWND, scaling_active: bool) {
     if hwnd.is_invalid() {
-        return 0;
+        return;
     }
-    let id = NEXT_BIND_ID.fetch_add(1, Ordering::Relaxed);
     let tid = current_thread_id();
     ACTIVE_BIND_ID.store(id, Ordering::Relaxed);
     BOUND_HWND.store(Some(hwnd));
@@ -149,16 +160,29 @@ pub fn bind_window(hwnd: HWND, scaling_active: bool) -> usize {
     IN_SIZE_MOVE.store(false, Ordering::Relaxed);
     hooks::install_subclass(hwnd);
     hooks::install_getmsg_hook(tid);
-    id
 }
 
-pub fn set_mode(width: u32, height: u32, bpp: u32, active: bool) {
+pub(crate) fn set_active_binding_state(id: usize, scaling_active: bool, mode_active: bool) {
+    ACTIVE_BIND_ID.store(id, Ordering::Relaxed);
+    LOGICAL_SCALING_ACTIVE.store(scaling_active, Ordering::Relaxed);
+    MODE_ACTIVE.store(mode_active, Ordering::Relaxed);
+}
+
+pub(crate) fn set_logical_dimensions(width: u32, height: u32, bpp: u32) {
     LOGICAL_WIDTH.store(width, Ordering::Relaxed);
     LOGICAL_HEIGHT.store(height, Ordering::Relaxed);
     LOGICAL_BPP.store(bpp, Ordering::Relaxed);
+}
+
+pub(crate) fn set_mode_active(active: bool) {
     if BOUND_HWND.load().is_some() {
         MODE_ACTIVE.store(active, Ordering::Relaxed);
     }
+}
+
+pub fn set_mode(width: u32, height: u32, bpp: u32, active: bool) {
+    set_logical_dimensions(width, height, bpp);
+    set_mode_active(active);
 }
 
 /// Keeps logical dimensions aligned with the exact primary surface dimensions presented by wgpu.
@@ -172,19 +196,11 @@ pub fn sync_presented_size(width: u32, height: u32) {
     }
 }
 
-pub fn set_scaling_active(bind_id: usize, active: bool) {
-    if bind_id == 0 || ACTIVE_BIND_ID.load(Ordering::Relaxed) != bind_id {
-        return;
-    }
-    LOGICAL_SCALING_ACTIVE.store(active, Ordering::Relaxed);
-    MODE_ACTIVE.store(false, Ordering::Relaxed);
-}
-
 pub fn is_active_owner(bind_id: usize) -> bool {
     bind_id != 0 && ACTIVE_BIND_ID.load(Ordering::Relaxed) == bind_id
 }
 
-pub fn unbind_window(bind_id: usize) {
+pub(crate) fn unbind_window(bind_id: usize) {
     if bind_id == 0
         || ACTIVE_BIND_ID
             .compare_exchange(bind_id, 0, Ordering::Relaxed, Ordering::Relaxed)

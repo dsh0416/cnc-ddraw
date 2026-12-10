@@ -75,6 +75,17 @@ pub(crate) unsafe extern "system" fn mciSendCommandA(
     flags: usize,
     params: usize,
 ) -> u32 {
+    // SAFETY: The original trampoline has the exact WinMM ABI.
+    unsafe { mci_send_command_a_or(device, msg, flags, params, original::mciSendCommandA) }
+}
+
+pub(crate) unsafe fn mci_send_command_a_or(
+    device: u32,
+    msg: u32,
+    flags: usize,
+    params: usize,
+    physical: unsafe extern "system" fn(u32, u32, usize, usize) -> u32,
+) -> u32 {
     if msg == MCI_PUT && flags == PUT_DESTINATION && params != 0 {
         let movie = *MOVIE.lock();
         if let (Some(movie), Some(host)) = (movie.filter(|m| m.device == device), bound_hwnd()) {
@@ -96,7 +107,7 @@ pub(crate) unsafe extern "system" fn mciSendCommandA(
     }
 
     // SAFETY: Forward the original caller's parameters with the exact WinMM ABI.
-    let result = unsafe { original::mciSendCommandA(device, msg, flags, params) };
+    let result = unsafe { physical(device, msg, flags, params) };
     if result == 0 && msg == MCI_WINDOW && flags & MCI_DGV_WINDOW_HWND as usize != 0 && params != 0
     {
         // SAFETY: MCI_DGV_WINDOW_HWND supplies the HWND member in the caller's packed block.

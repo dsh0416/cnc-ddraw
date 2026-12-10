@@ -9,11 +9,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcA, DefWindowProcW, DestroyWindow, EnumThreadWindows,
     GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetParent, GetWindow, GetWindowLongW,
-    GetWindowPlacement, GetWindowThreadProcessId, IsChild, IsIconic, IsWindowUnicode,
-    IsWindowVisible, KillTimer, PostMessageA, PostMessageW, RegisterClassW, SetTimer,
-    SetWindowPlacement, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, GW_CHILD, GW_HWNDNEXT,
-    GW_HWNDPREV, GW_OWNER, SET_WINDOW_POS_FLAGS, WINDOWPLACEMENT, WINDOW_EX_STYLE,
-    WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WNDCLASSW,
+    GetWindowThreadProcessId, IsChild, IsIconic, IsWindowUnicode, IsWindowVisible, KillTimer,
+    PostMessageA, PostMessageW, RegisterClassW, SetTimer, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE,
+    GW_CHILD, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, SET_WINDOW_POS_FLAGS, WINDOWPLACEMENT,
+    WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WNDCLASSW,
 };
 
 use super::original;
@@ -97,13 +96,13 @@ pub(crate) fn window_placement(hwnd: HWND) -> Result<WINDOWPLACEMENT> {
         ..Default::default()
     };
     // SAFETY: `placement.length` is initialized to the exact struct size.
-    unsafe { GetWindowPlacement(hwnd, &mut placement)? };
+    unsafe { original::GetWindowPlacement(hwnd, &mut placement).ok()? };
     Ok(placement)
 }
 
 pub(crate) fn set_window_placement(hwnd: HWND, placement: &WINDOWPLACEMENT) -> Result<()> {
     // SAFETY: `placement` is a valid reference to an initialized WINDOWPLACEMENT.
-    unsafe { SetWindowPlacement(hwnd, placement) }
+    unsafe { original::SetWindowPlacement(hwnd, placement).ok() }
 }
 
 pub(crate) fn class_name(hwnd: HWND) -> Option<String> {
@@ -228,16 +227,6 @@ pub(crate) fn set_window_pos(
         )
         .ok()
     }
-}
-
-pub(crate) fn bring_window_to_top(hwnd: HWND) -> bool {
-    // SAFETY: BringWindowToTop validates the HWND internally.
-    unsafe { original::BringWindowToTop(hwnd).as_bool() }
-}
-
-pub(crate) fn set_foreground_window(hwnd: HWND) -> bool {
-    // SAFETY: SetForegroundWindow validates the HWND internally.
-    unsafe { original::SetForegroundWindow(hwnd).as_bool() }
 }
 
 pub(crate) fn destroy_window(hwnd: HWND) {

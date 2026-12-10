@@ -12,6 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_VISIBLE,
 };
 
+use crate::compat;
 use crate::config::Config;
 use crate::win32::geometry::{adjust_window_rect_ex, is_window, monitor_info, window_rect};
 use crate::win32::hwnd::{
@@ -80,6 +81,10 @@ impl HostWindow {
             return Err(err);
         }
         Ok(host)
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd.get()
     }
 
     pub fn is_fullscreen(&self) -> bool {
@@ -156,6 +161,22 @@ impl HostWindow {
         if style_ok && rect_ok {
             return Ok(());
         }
+        if compat::log_enabled() {
+            let cur_rc = window_rect(hwnd).ok();
+            compat::log_msg(&format!(
+                "borderless fullscreen drifted: hwnd={:?} style={:#x} ex_style={:#x} rect={:?} monitor={:?}; restoring",
+                hwnd.0,
+                cur_style,
+                cur_ex_style,
+                cur_rc.map(|r| (r.left, r.top, r.right, r.bottom)),
+                (
+                    info.rcMonitor.left,
+                    info.rcMonitor.top,
+                    info.rcMonitor.right,
+                    info.rcMonitor.bottom,
+                ),
+            ));
+        }
         self.apply_borderless_fullscreen()
     }
 
@@ -169,19 +190,14 @@ impl HostWindow {
             | WS_EX_STATICEDGE.0
             | WS_EX_TOPMOST.0;
         let visible = (style(hwnd) as u32) & WS_VISIBLE.0;
-        set_window_long(
-            hwnd,
-            GWL_STYLE,
-            (((self.orig_style as u32 & !WS_OVERLAPPEDWINDOW.0) | WS_POPUP.0) | visible) as i32,
-        )?;
-        set_window_long(
-            hwnd,
-            GWL_EXSTYLE,
-            (self.orig_ex_style as u32 & !stripped_ex) as i32,
-        )?;
+        let next_style =
+            (((self.orig_style as u32 & !WS_OVERLAPPEDWINDOW.0) | WS_POPUP.0) | visible) as i32;
+        let next_ex_style = (self.orig_ex_style as u32 & !stripped_ex) as i32;
+        set_window_long(hwnd, GWL_STYLE, next_style)?;
+        set_window_long(hwnd, GWL_EXSTYLE, next_ex_style)?;
         // Explicitly demote out of the Topmost band (legacy games like RA2 create their
         // main HWND with WS_EX_TOPMOST) so Alt+Tab lets other windows rise cleanly above us.
-        set_window_pos(
+        let res = set_window_pos(
             hwnd,
             Some(HWND_NOTOPMOST),
             rect.left,
@@ -189,7 +205,20 @@ impl HostWindow {
             rect.right - rect.left,
             rect.bottom - rect.top,
             SWP_FRAMECHANGED | SWP_NOACTIVATE,
-        )
+        );
+        if compat::log_enabled() {
+            compat::log_msg(&format!(
+                "apply_borderless_fullscreen: hwnd={:?} monitor=({},{},{},{}) style={:#x} ex_style={:#x}",
+                hwnd.0,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                next_style as u32,
+                next_ex_style as u32,
+            ));
+        }
+        res
     }
 
     fn apply_windowed(&mut self, logical_w: u32, logical_h: u32, cfg: &Config) -> Result<()> {
@@ -243,7 +272,7 @@ impl HostWindow {
             (x, y, w, h)
         };
 
-        set_window_pos(
+        let res = set_window_pos(
             hwnd,
             Some(HWND_NOTOPMOST),
             x,
@@ -251,7 +280,14 @@ impl HostWindow {
             win_w,
             win_h,
             SWP_FRAMECHANGED | SWP_NOACTIVATE,
-        )
+        );
+        if compat::log_enabled() {
+            compat::log_msg(&format!(
+                "apply_windowed: hwnd={:?} rect=({},{},{}x{}) logical={}x{} style={:#x}",
+                hwnd.0, x, y, win_w, win_h, logical_w, logical_h, next_style,
+            ));
+        }
+        res
     }
 
     pub fn restore(self) -> Result<()> {

@@ -7,22 +7,24 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BITSPIXEL, HORZRES, LOGPIXELSX, LOGPIXELSY, VERTRES};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, HWND_TOP, HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CANCELMODE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_FORCEMINIMIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL,
+    WINDOWPLACEMENT, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CANCELMODE, WM_DISPLAYCHANGE,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL,
     WM_MOVE, WM_MOVING, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_NCLBUTTONUP, WM_NCPAINT, WM_RBUTTONDOWN, WM_SIZE, WM_SIZING, WM_SYSCHAR, WM_SYSCOMMAND,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WS_CHILD,
 };
 
+use crate::compat;
 use crate::config;
 use crate::win32::geometry::{
     client_to_screen, clip_cursor, cursor_pos, get_capture, map_rect, screen_to_client,
     set_cursor_pos, window_rect,
 };
 use crate::win32::hwnd::{
-    bring_window_to_top, desktop_window, enum_thread_windows, ex_style, foreground_window,
-    is_child, is_iconic, is_visible, kill_timer, post_message, set_foreground_window,
-    set_window_pos, style,
+    desktop_window, enum_thread_windows, ex_style, foreground_window, is_child, is_iconic,
+    is_visible, kill_timer, post_message, set_window_pos, style,
 };
 
 use super::input::{
@@ -33,7 +35,8 @@ use super::input::{
 use super::overlay::ensure_present_on_top_if_active;
 use super::{
     bound_hwnd, bound_thread_id, is_in_size_move, is_present_hwnd, is_scaling_active, logical_mode,
-    present_hwnd, set_in_size_move, FLUSH_TIMER_ID, WM_APP_FLUSH,
+    present_hwnd, set_in_size_move, FLUSH_TIMER_ID, WM_APP_FLUSH, WM_APP_LOGICAL_DISPLAYCHANGE,
+    WM_APP_LOGICAL_SIZE,
 };
 
 const VK_TAB_CODE: usize = 0x09;
@@ -163,10 +166,10 @@ pub(super) fn virtual_system_metrics(index: i32) -> Option<i32> {
 }
 
 pub(super) fn virtual_client_to_screen(hwnd: HWND, pt: &mut POINT) -> Option<bool> {
-    let (bound, _, _, _) = logical_mode()?;
-    if hwnd == bound {
+    if is_scaling_active() && bound_hwnd() == Some(hwnd) {
         return Some(true);
     }
+    let (bound, _, _, _) = logical_mode()?;
     if is_related_dialog_window(bound, hwnd) {
         return Some(client_to_screen(hwnd, pt) && screen_to_client(bound, pt));
     }
@@ -174,10 +177,10 @@ pub(super) fn virtual_client_to_screen(hwnd: HWND, pt: &mut POINT) -> Option<boo
 }
 
 pub(super) fn virtual_screen_to_client(hwnd: HWND, pt: &mut POINT) -> Option<bool> {
-    let (bound, _, _, _) = logical_mode()?;
-    if hwnd == bound {
+    if is_scaling_active() && bound_hwnd() == Some(hwnd) {
         return Some(true);
     }
+    let (bound, _, _, _) = logical_mode()?;
     if is_related_dialog_window(bound, hwnd) {
         return Some(client_to_screen(bound, pt) && screen_to_client(hwnd, pt));
     }
@@ -212,7 +215,10 @@ pub(super) fn set_virtual_cursor_pos(x: i32, y: i32) -> Option<bool> {
     client_to_screen(bound, &mut pt).then(|| set_cursor_pos(pt.x, pt.y))
 }
 
-pub(super) fn clip_virtual_cursor(rect: Option<&RECT>) -> bool {
+pub(super) fn clip_virtual_cursor_with(
+    rect: Option<&RECT>,
+    physical: impl FnOnce(Option<&RECT>) -> bool,
+) -> bool {
     if let (Some((bound, w, h, _)), Some(r)) = (logical_mode(), rect) {
         if !is_game_foreground(bound) || is_in_size_move() {
             return true;
@@ -235,9 +241,9 @@ pub(super) fn clip_virtual_cursor(rect: Option<&RECT>) -> bool {
                 bottom: b + 1,
             },
         );
-        return clip_cursor(Some(&mapped));
+        return physical(Some(&mapped));
     }
-    clip_cursor(rect)
+    physical(rect)
 }
 
 pub(super) fn virtual_clip_cursor() -> Option<RECT> {
@@ -267,6 +273,12 @@ pub(super) fn handle_set_window_pos_with(
     physical: impl FnOnce(HWND, HWND, i32, i32, i32, i32, u32) -> bool,
 ) -> bool {
     if is_scaling_active() && bound_hwnd() == Some(hwnd) {
+        if compat::log_enabled() {
+            compat::log_msg(&format!(
+                "blocked SetWindowPos on bound hwnd={:?}: ({},{},{}x{}) flags={:#x}",
+                hwnd.0, x, y, cx, cy, flags
+            ));
+        }
         return true;
     }
     let mode = logical_mode();
@@ -291,13 +303,16 @@ pub(super) fn handle_set_window_pos_with(
     ok
 }
 
-pub(super) fn handle_bring_window_to_top(hwnd: HWND) -> bool {
+pub(super) fn handle_bring_window_to_top_with(
+    hwnd: HWND,
+    physical: impl FnOnce(HWND) -> bool,
+) -> bool {
     if let Some((bound, _, _, _)) = logical_mode() {
         if !is_game_foreground(bound) && (hwnd == bound || is_related_dialog_window(bound, hwnd)) {
             return true;
         }
     }
-    let ok = bring_window_to_top(hwnd);
+    let ok = physical(hwnd);
     if let Some((bound, _, _, _)) = logical_mode() {
         if !is_present_hwnd(hwnd) && (hwnd == bound || is_related_dialog_window(bound, hwnd)) {
             ensure_present_on_top_if_active(bound);
@@ -306,7 +321,10 @@ pub(super) fn handle_bring_window_to_top(hwnd: HWND) -> bool {
     ok
 }
 
-pub(super) fn handle_set_foreground_window(hwnd: HWND) -> bool {
+pub(super) fn handle_set_foreground_window_with(
+    hwnd: HWND,
+    physical: impl FnOnce(HWND) -> bool,
+) -> bool {
     if let Some((bound, _, _, _)) = logical_mode() {
         // When the user Alt+Tabs away, games shielded by `noactivateapp` still believe they own
         // focus and may call `SetForegroundWindow` on menu transitions; never steal focus back.
@@ -314,7 +332,7 @@ pub(super) fn handle_set_foreground_window(hwnd: HWND) -> bool {
             return true;
         }
     }
-    set_foreground_window(hwnd)
+    physical(hwnd)
 }
 
 pub(super) fn handle_move_window_with(
@@ -327,6 +345,12 @@ pub(super) fn handle_move_window_with(
     physical: impl FnOnce(HWND, i32, i32, i32, i32, bool) -> bool,
 ) -> bool {
     if is_scaling_active() && bound_hwnd() == Some(hwnd) {
+        if compat::log_enabled() {
+            compat::log_msg(&format!(
+                "blocked MoveWindow on bound hwnd={:?}: ({},{},{}x{})",
+                hwnd.0, x, y, width, height
+            ));
+        }
         return true;
     }
     if let Some((bound, _, _, _)) = logical_mode() {
@@ -340,16 +364,113 @@ pub(super) fn handle_move_window_with(
     physical(hwnd, x, y, width, height, repaint)
 }
 
-pub(super) fn blocked_window_long(hwnd: HWND, index: i32) -> Option<i32> {
+pub(super) fn blocked_window_long(hwnd: HWND, index: i32, new_long: i32) -> Option<i32> {
     if is_scaling_active() && bound_hwnd() == Some(hwnd) {
         if index == GWL_STYLE.0 {
+            if compat::log_enabled() {
+                compat::log_msg(&format!(
+                    "blocked SetWindowLong(GWL_STYLE) on bound hwnd={:?}: {:#x}",
+                    hwnd.0, new_long as u32
+                ));
+            }
             return Some(style(hwnd));
         }
         if index == GWL_EXSTYLE.0 {
+            if compat::log_enabled() {
+                compat::log_msg(&format!(
+                    "blocked SetWindowLong(GWL_EXSTYLE) on bound hwnd={:?}: {:#x}",
+                    hwnd.0, new_long as u32
+                ));
+            }
             return Some(ex_style(hwnd));
         }
     }
     None
+}
+
+pub(super) enum ShowWindowDecision {
+    Block(bool),
+    Forward(i32),
+}
+
+pub(super) fn handle_show_window(hwnd: HWND, cmd: i32) -> ShowWindowDecision {
+    if is_scaling_active() && bound_hwnd() == Some(hwnd) {
+        let visible = is_visible(hwnd);
+        let iconic = is_iconic(hwnd);
+        if cmd == SW_SHOWMAXIMIZED.0 || cmd == SW_MAXIMIZE.0 {
+            if compat::log_enabled() {
+                compat::log_msg(&format!(
+                    "intercepted ShowWindow(MAXIMIZE={cmd}) on bound hwnd={:?}",
+                    hwnd.0
+                ));
+            }
+            return if visible && !iconic {
+                ShowWindowDecision::Block(true)
+            } else {
+                ShowWindowDecision::Forward(SW_SHOW.0)
+            };
+        }
+        if (cmd == SW_SHOWNORMAL.0 || cmd == SW_RESTORE.0) && visible && !iconic {
+            return ShowWindowDecision::Block(true);
+        }
+        if cmd == SW_MINIMIZE.0
+            || cmd == SW_SHOWMINIMIZED.0
+            || cmd == SW_SHOWMINNOACTIVE.0
+            || cmd == SW_FORCEMINIMIZE.0
+        {
+            if compat::log_enabled() {
+                compat::log_msg(&format!(
+                    "blocked ShowWindow(MINIMIZE={cmd}) on bound hwnd={:?}",
+                    hwnd.0
+                ));
+            }
+            return ShowWindowDecision::Block(visible);
+        }
+    }
+    ShowWindowDecision::Forward(cmd)
+}
+
+pub(super) fn should_block_set_window_placement(hwnd: HWND) -> bool {
+    if is_scaling_active() && bound_hwnd() == Some(hwnd) {
+        if compat::log_enabled() {
+            compat::log_msg(&format!(
+                "blocked SetWindowPlacement on bound hwnd={:?}",
+                hwnd.0
+            ));
+        }
+        return true;
+    }
+    false
+}
+
+pub(super) fn virtual_window_placement(hwnd: HWND, placement: &mut WINDOWPLACEMENT) {
+    if let Some((bound, w, h, _)) = logical_mode() {
+        if hwnd == bound {
+            placement.rcNormalPosition = RECT {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            };
+            if placement.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
+                placement.showCmd = SW_SHOWNORMAL.0 as u32;
+            }
+        }
+    }
+}
+
+pub(super) fn virtual_display_mode() -> Option<(u32, u32, u32)> {
+    logical_mode().map(|(_, w, h, bpp)| (w, h, bpp))
+}
+
+pub(super) fn should_block_change_display_settings() -> bool {
+    if is_scaling_active() {
+        if compat::log_enabled() {
+            compat::log_msg("blocked ChangeDisplaySettings while scaling is active");
+        }
+        return true;
+    }
+    false
 }
 
 pub(super) fn virtual_device_caps(index: i32) -> Option<i32> {
@@ -441,6 +562,7 @@ pub(super) enum SubclassAction {
     Return(LRESULT),
     DefWindowProc,
     Forward(LPARAM),
+    ForwardMessage(u32, WPARAM, LPARAM),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -458,6 +580,12 @@ pub(super) fn handle_subclass_message(
             cb.flush_pending_present(false);
         }
         return SubclassAction::Return(LRESULT(0));
+    }
+    if msg == WM_APP_LOGICAL_SIZE {
+        return SubclassAction::ForwardMessage(WM_SIZE, wparam, lparam);
+    }
+    if msg == WM_APP_LOGICAL_DISPLAYCHANGE {
+        return SubclassAction::ForwardMessage(WM_DISPLAYCHANGE, wparam, lparam);
     }
     if msg == WM_TIMER && wparam.0 == FLUSH_TIMER_ID {
         kill_timer(hwnd, FLUSH_TIMER_ID);
@@ -564,6 +692,15 @@ pub(super) fn handle_subclass_message(
         if let Some(cb) = super::host_callbacks() {
             cb.on_host_window_changed();
         }
+        if is_scaling_active() {
+            // Never forward physical host window geometry (e.g. monitor size or windowed
+            // desktop origin) to the game's WndProc; logical dimensions are delivered via
+            // WM_APP_LOGICAL_SIZE on SetDisplayMode.
+            return SubclassAction::DefWindowProc;
+        }
+    }
+    if msg == WM_DISPLAYCHANGE && is_bound && is_scaling_active() {
+        return SubclassAction::DefWindowProc;
     }
     // Only remap physical coordinates on `bound` when no owned presentation overlay exists;
     // when `PRESENT_HWND` is active, `present_wndproc` and `getmsg_hook` deliver logical coords.
@@ -711,5 +848,39 @@ mod tests {
                 y: mid_y / 2,
             }
         );
+    }
+
+    #[test]
+    fn synthetic_logical_mode_messages_translate_to_win32_messages() {
+        let act = AtomicBool::new(false);
+        let act_app = AtomicBool::new(false);
+        let alt = AtomicBool::new(false);
+        let hwnd = HWND(0x4321 as *mut c_void);
+        let size_lp = LPARAM(((720u32 << 16) | 1280u32) as isize);
+
+        assert!(matches!(
+            handle_subclass_message(
+                hwnd,
+                WM_APP_LOGICAL_SIZE,
+                WPARAM(0),
+                size_lp,
+                &act,
+                &act_app,
+                &alt,
+            ),
+            SubclassAction::ForwardMessage(WM_SIZE, WPARAM(0), lp) if lp == size_lp
+        ));
+        assert!(matches!(
+            handle_subclass_message(
+                hwnd,
+                WM_APP_LOGICAL_DISPLAYCHANGE,
+                WPARAM(16),
+                size_lp,
+                &act,
+                &act_app,
+                &alt,
+            ),
+            SubclassAction::ForwardMessage(WM_DISPLAYCHANGE, WPARAM(16), lp) if lp == size_lp
+        ));
     }
 }

@@ -1,298 +1,134 @@
-//! Win32 calls made by the game can see virtual coordinates. Calls originating in other
-//! modules, including our renderer, and explicit original calls use the physical APIs.
-use std::ffi::CStr;
+//! Win32 calls originating from the game executable (including through AppCompat shims) or
+//! companion DLLs in the game directory see virtual coordinates and protected window state.
+//! Calls originating in `ddraw.dll` itself, GPU drivers, or Windows internals use the physical APIs.
+use std::ffi::{c_void, CStr};
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use retour::{Function, GenericDetour};
-use windows::core::{Error, Owned, Result, BOOL, HSTRING, PCSTR, PCWSTR};
+use windows::core::{Error, Owned, Result, BOOL, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
     E_FAIL, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::HDC;
+use windows::Win32::Graphics::Gdi::{DEVMODEA, DEVMODEW, HDC};
 use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleExW, GetModuleHandleW, GetProcAddress, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-    GET_MODULE_HANDLE_EX_FLAG_PIN,
+    GET_MODULE_HANDLE_EX_FLAG_PIN, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::Win32::UI::WindowsAndMessaging::{DLGPROC, DLGTEMPLATE};
+use windows::Win32::UI::WindowsAndMessaging::{DLGPROC, DLGTEMPLATE, WINDOWPLACEMENT};
 
 use super::hotpatch::HotpatchSite;
-use crate::window::{bound_hwnd, hooks, is_scaling_active};
+use crate::window::{bound_hwnd, hooks};
 
 mod geometry_import;
 mod road_rash_text;
 pub use road_rash_text::prepare_road_rash_text;
 
-struct GameImages {
+#[derive(Default)]
+struct ModuleCache {
+    game_modules: Vec<Range<usize>>,
+    other_modules: Vec<Range<usize>>,
+}
+
+struct ModuleClassifier {
     executable: Range<usize>,
-    poq_graphics: Option<Range<usize>>,
+    ddraw: Option<Range<usize>>,
+    exe_dir_lower: Option<String>,
+    cache: RwLock<ModuleCache>,
 }
 
-impl GameImages {
-    fn contains(&self, caller: usize, allow_poq_graphics: bool) -> bool {
-        self.executable.contains(&caller)
-            || (allow_poq_graphics
-                && self
-                    .poq_graphics
-                    .as_ref()
-                    .is_some_and(|image| image.contains(&caller)))
-    }
-}
-
-static GAME_IMAGES: OnceLock<GameImages> = OnceLock::new();
-static INSTALL: Mutex<()> = Mutex::new(());
-static GAME_CLIENT_TO_SCREEN: OnceLock<ClientToScreen::Proc> = OnceLock::new();
-static GAME_SCREEN_TO_CLIENT: OnceLock<ScreenToClient::Proc> = OnceLock::new();
-static GAME_GET_WINDOW_RECT: OnceLock<GetWindowRect::Proc> = OnceLock::new();
-static GAME_GET_CLIENT_RECT: OnceLock<GetClientRect::Proc> = OnceLock::new();
-static GAME_GET_CURSOR_POS: OnceLock<GetCursorPos::Proc> = OnceLock::new();
-static GAME_SET_CURSOR_POS: OnceLock<SetCursorPos::Proc> = OnceLock::new();
-static GAME_WINDOW_FROM_POINT: OnceLock<WindowFromPoint::Proc> = OnceLock::new();
-static GAME_SET_WINDOW_POS: OnceLock<SetWindowPos::Proc> = OnceLock::new();
-static GAME_MOVE_WINDOW: OnceLock<MoveWindow::Proc> = OnceLock::new();
-static GAME_SET_WINDOW_LONG_A: OnceLock<SetWindowLongA::Proc> = OnceLock::new();
-static GAME_SET_WINDOW_LONG_W: OnceLock<SetWindowLongW::Proc> = OnceLock::new();
-
-fn install_game_geometry_imports(module: HMODULE) {
-    let exe = std::env::current_exe().ok();
-    let name = exe.as_deref().and_then(std::path::Path::file_name);
-    if !name.is_some_and(|name| {
-        ["gamemd.exe", "gamemd-spawn.exe", "ra2md.exe"]
-            .iter()
-            .any(|exe| name.eq_ignore_ascii_case(exe))
-    }) {
-        return;
+impl ModuleClassifier {
+    fn new(exe_module: HMODULE) -> Result<Self> {
+        let executable = module_image(exe_module)?;
+        let ddraw_hmod = module_from_address(ensure_installed as *const ()).ok();
+        let ddraw = ddraw_hmod
+            .filter(|&h| h != exe_module)
+            .and_then(|h| module_image(h).ok());
+        let exe_dir_lower = std::env::current_exe().ok().and_then(|p| {
+            p.parent()
+                .map(|dir| dir.to_string_lossy().to_ascii_lowercase())
+        });
+        Ok(Self {
+            executable,
+            ddraw,
+            exe_dir_lower,
+            cache: RwLock::new(ModuleCache::default()),
+        })
     }
 
-    // The game combines window geometry, coordinate conversions, and cursor queries
-    // across battlefield blits, battle menus, and hover tooltips (ToolTipManager calls
-    // GetCursorPos followed by ScreenToClient). All of these imports must share one
-    // coordinate space even when a USER32 export cannot be hotpatched or is reached
-    // via an AppCompat shim.
-    // SAFETY: Each callback and saved function slot use the ABI of the named import.
-    unsafe {
-        install_game_geometry_import(
-            module,
-            c"ClientToScreen",
-            &GAME_CLIENT_TO_SCREEN,
-            game_client_to_screen as ClientToScreen::Proc,
-        );
-        install_game_geometry_import(
-            module,
-            c"ScreenToClient",
-            &GAME_SCREEN_TO_CLIENT,
-            game_screen_to_client as ScreenToClient::Proc,
-        );
-        install_game_geometry_import(
-            module,
-            c"GetWindowRect",
-            &GAME_GET_WINDOW_RECT,
-            game_get_window_rect as GetWindowRect::Proc,
-        );
-        install_game_geometry_import(
-            module,
-            c"GetClientRect",
-            &GAME_GET_CLIENT_RECT,
-            game_get_client_rect as GetClientRect::Proc,
-        );
-        install_game_geometry_import(
-            module,
-            c"GetCursorPos",
-            &GAME_GET_CURSOR_POS,
-            game_get_cursor_pos as GetCursorPos::Proc,
-        );
-        install_game_geometry_import(
-            module,
-            c"SetCursorPos",
-            &GAME_SET_CURSOR_POS,
-            game_set_cursor_pos as SetCursorPos::Proc,
-        );
-        install_game_geometry_import(
-            module,
-            c"WindowFromPoint",
-            &GAME_WINDOW_FROM_POINT,
-            game_window_from_point as WindowFromPoint::Proc,
-        );
-        install_game_geometry_import(
-            module,
-            c"SetWindowPos",
-            &GAME_SET_WINDOW_POS,
-            game_set_window_pos as SetWindowPos::Proc,
-        );
-        install_game_geometry_import(
-            module,
-            c"MoveWindow",
-            &GAME_MOVE_WINDOW,
-            game_move_window as MoveWindow::Proc,
-        );
-        install_game_geometry_import(
-            module,
-            c"SetWindowLongA",
-            &GAME_SET_WINDOW_LONG_A,
-            game_set_window_long_a as SetWindowLongA::Proc,
-        );
-        install_game_geometry_import(
-            module,
-            c"SetWindowLongW",
-            &GAME_SET_WINDOW_LONG_W,
-            game_set_window_long_w as SetWindowLongW::Proc,
-        );
+    fn is_game_caller(&self, caller: usize) -> bool {
+        if self.ddraw.as_ref().is_some_and(|r| r.contains(&caller)) {
+            return false;
+        }
+        if self.executable.contains(&caller) {
+            return true;
+        }
+        {
+            let cache = self.cache.read();
+            if cache.game_modules.iter().any(|r| r.contains(&caller)) {
+                return true;
+            }
+            if cache.other_modules.iter().any(|r| r.contains(&caller)) {
+                return false;
+            }
+        }
+        self.classify_and_cache(caller)
     }
-}
 
-/// The name must identify an import with the ABI of the supplied callback.
-unsafe fn install_game_geometry_import<F: Function>(
-    module: HMODULE,
-    name: &CStr,
-    original: &OnceLock<F>,
-    callback: F,
-) {
-    let result = (|| -> Result<bool> {
-        let Some(slot) = geometry_import::find(module, name)? else {
-            return Ok(false);
+    fn classify_and_cache(&self, caller: usize) -> bool {
+        let Ok(hmod) = module_from_address(caller as *const ()) else {
+            return false;
         };
-        pin_image(callback.to_ptr())?;
-        // SAFETY: The validated import's ABI matches the caller-supplied function type.
-        let physical = unsafe { F::from_ptr(slot.original()) };
-        original.set(physical).map_err(|_| E_FAIL)?;
-        // SAFETY: The replacement matches this import and its module has been pinned.
-        unsafe { slot.install(callback.to_ptr())? };
-        Ok(true)
-    })();
-    let name = name.to_string_lossy();
-    let message = match result {
-        Ok(true) => format!("Game {name} import installed"),
-        Ok(false) => format!("Game {name} import not found"),
-        Err(error) => format!("installing game {name} import: {error}"),
-    };
-    crate::compat::log_msg(&message);
-}
-
-unsafe extern "system" fn game_client_to_screen(hwnd: HWND, pt: *mut POINT) -> BOOL {
-    // The bound window's logical origin is already known before the game sets its display mode.
-    if !pt.is_null() && is_scaling_active() && bound_hwnd() == Some(hwnd) {
-        return BOOL(1);
+        let Ok(range) = module_image(hmod) else {
+            return false;
+        };
+        let path = super::module_path_at(caller as *const c_void);
+        let is_game = self.exe_dir_lower.as_deref().is_some_and(|exe_dir| {
+            path.as_deref()
+                .and_then(|p| p.parent())
+                .map(|dir| dir.to_string_lossy().to_ascii_lowercase())
+                .is_some_and(|dir| dir == exe_dir)
+        });
+        let mut cache = self.cache.write();
+        let bucket = if is_game {
+            &mut cache.game_modules
+        } else {
+            &mut cache.other_modules
+        };
+        if !bucket
+            .iter()
+            .any(|r| r.start == range.start && r.end == range.end)
+        {
+            bucket.push(range);
+        }
+        is_game
     }
-    let physical = *GAME_CLIENT_TO_SCREEN
-        .get()
-        .expect("published before replacing the import");
-    // SAFETY: The original import and this callback have the same Win32 ABI.
-    unsafe { hooks::client_to_screen_or(hwnd, pt, physical) }
 }
 
-unsafe extern "system" fn game_screen_to_client(hwnd: HWND, pt: *mut POINT) -> BOOL {
-    let physical = *GAME_SCREEN_TO_CLIENT
-        .get()
-        .expect("published before replacing the import");
-    // SAFETY: The original import and this callback have the same Win32 ABI.
-    unsafe { hooks::screen_to_client_or(hwnd, pt, physical) }
-}
+static CLASSIFIER: OnceLock<ModuleClassifier> = OnceLock::new();
+static INSTALL: Mutex<()> = Mutex::new(());
 
-unsafe extern "system" fn game_get_window_rect(hwnd: HWND, rect: *mut RECT) -> BOOL {
-    let physical = *GAME_GET_WINDOW_RECT
-        .get()
-        .expect("published before replacing the import");
-    // SAFETY: The original import and this callback have the same Win32 ABI.
-    unsafe { hooks::get_window_rect_or(hwnd, rect, physical) }
-}
-
-unsafe extern "system" fn game_get_client_rect(hwnd: HWND, rect: *mut RECT) -> BOOL {
-    let physical = *GAME_GET_CLIENT_RECT
-        .get()
-        .expect("published before replacing the import");
-    // SAFETY: The original import and this callback have the same Win32 ABI.
-    unsafe { hooks::get_client_rect_or(hwnd, rect, physical) }
-}
-
-unsafe extern "system" fn game_get_cursor_pos(pt: *mut POINT) -> BOOL {
-    let physical = *GAME_GET_CURSOR_POS
-        .get()
-        .expect("published before replacing the import");
-    // SAFETY: The original import and this callback have the same Win32 ABI.
-    unsafe { hooks::get_cursor_pos_or(pt, physical) }
-}
-
-unsafe extern "system" fn game_set_cursor_pos(x: i32, y: i32) -> BOOL {
-    let physical = *GAME_SET_CURSOR_POS
-        .get()
-        .expect("published before replacing the import");
-    // SAFETY: The original import and this callback have the same Win32 ABI.
-    unsafe { hooks::set_cursor_pos_or(x, y, physical) }
-}
-
-unsafe extern "system" fn game_window_from_point(point: POINT) -> HWND {
-    let physical = *GAME_WINDOW_FROM_POINT
-        .get()
-        .expect("published before replacing the import");
-    // SAFETY: The original import and this callback have the same Win32 ABI.
-    unsafe { hooks::window_from_point_or(point, physical) }
-}
-
-unsafe extern "system" fn game_set_window_pos(
-    hwnd: HWND,
-    insert_after: HWND,
-    x: i32,
-    y: i32,
-    cx: i32,
-    cy: i32,
-    flags: u32,
-) -> BOOL {
-    let physical = *GAME_SET_WINDOW_POS
-        .get()
-        .expect("published before replacing the import");
-    // SAFETY: The original import and this callback have the same Win32 ABI.
-    unsafe { hooks::set_window_pos_or(hwnd, insert_after, x, y, cx, cy, flags, physical) }
-}
-
-unsafe extern "system" fn game_move_window(
-    hwnd: HWND,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    repaint: BOOL,
-) -> BOOL {
-    let physical = *GAME_MOVE_WINDOW
-        .get()
-        .expect("published before replacing the import");
-    // SAFETY: The original import and this callback have the same Win32 ABI.
-    unsafe { hooks::move_window_or(hwnd, x, y, width, height, repaint, physical) }
-}
-
-unsafe extern "system" fn game_set_window_long_a(hwnd: HWND, index: i32, new_long: i32) -> i32 {
-    let physical = *GAME_SET_WINDOW_LONG_A
-        .get()
-        .expect("published before replacing the import");
-    // SAFETY: The original import and this callback have the same Win32 ABI.
-    unsafe { hooks::set_window_long_or(hwnd, index, new_long, physical) }
-}
-
-unsafe extern "system" fn game_set_window_long_w(hwnd: HWND, index: i32, new_long: i32) -> i32 {
-    let physical = *GAME_SET_WINDOW_LONG_W
-        .get()
-        .expect("published before replacing the import");
-    // SAFETY: The original import and this callback have the same Win32 ABI.
-    unsafe { hooks::set_window_long_or(hwnd, index, new_long, physical) }
+fn module_from_address(address: *const ()) -> Result<HMODULE> {
+    let mut module = HMODULE::default();
+    // SAFETY: FROM_ADDRESS | UNCHANGED_REFCOUNT resolves the containing loaded module without
+    // modifying its reference count.
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(address.cast()),
+            &mut module,
+        )?;
+    }
+    Ok(module)
 }
 
 fn module_image(module: HMODULE) -> Result<Range<usize>> {
     let info = super::module_info(module)?;
     let base = info.lpBaseOfDll as usize;
     Ok(base..base.checked_add(info.SizeOfImage as usize).ok_or(E_FAIL)?)
-}
-
-fn poq_graphics_image() -> Option<Range<usize>> {
-    let executable = std::env::current_exe().ok()?;
-    if !executable.file_name()?.eq_ignore_ascii_case("Poq.exe") {
-        return None;
-    }
-    let path = HSTRING::from(executable.with_file_name("Gfx3D.dll").as_path());
-    // SAFETY: The HSTRING supplies a terminated path. Poq.exe imports this DLL for its lifetime.
-    let module = unsafe { GetModuleHandleW(PCWSTR(path.as_ptr())) }.ok()?;
-    module_image(module).ok()
 }
 
 fn pin_image(address: *const ()) -> Result<()> {
@@ -310,6 +146,57 @@ fn pin_image(address: *const ()) -> Result<()> {
 fn flush_code() -> Result<()> {
     // SAFETY: A null address flushes the current process's instruction cache.
     unsafe { FlushInstructionCache(GetCurrentProcess(), None, 0) }
+}
+
+/// Installs an IAT redirect on the main executable for one named import.
+///
+/// # Safety
+/// `dll` and `name` must identify an import with the exact Win32 ABI of `F`.
+unsafe fn install_exe_import<F: Function>(
+    module: HMODULE,
+    dll: &CStr,
+    name: &CStr,
+    original: &OnceLock<F>,
+    callback: F,
+) -> bool {
+    let result = (|| -> Result<Option<*const ()>> {
+        let Some(slot) = geometry_import::find(module, dll, name)? else {
+            return Ok(None);
+        };
+        pin_image(callback.to_ptr())?;
+        let orig_ptr = slot.original();
+        // SAFETY: The validated import's ABI matches the caller-supplied function type.
+        let physical = unsafe { F::from_ptr(orig_ptr) };
+        original.set(physical).map_err(|_| E_FAIL)?;
+        // SAFETY: The replacement matches this import and its module has been pinned.
+        unsafe { slot.install(callback.to_ptr())? };
+        Ok(Some(orig_ptr))
+    })();
+    match result {
+        Ok(Some(orig_ptr)) => {
+            if crate::compat::log_enabled() {
+                let owner = super::module_path_at(orig_ptr.cast())
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                crate::compat::log_msg(&format!(
+                    "IAT hook installed: {}!{} (original target in {})",
+                    dll.to_string_lossy(),
+                    name.to_string_lossy(),
+                    owner,
+                ));
+            }
+            true
+        }
+        Ok(None) => false,
+        Err(error) => {
+            crate::compat::log_msg(&format!(
+                "installing IAT hook {}!{}: {error}",
+                dll.to_string_lossy(),
+                name.to_string_lossy(),
+            ));
+            false
+        }
+    }
 }
 
 struct Prepared<F: Function> {
@@ -441,11 +328,13 @@ fn publish_sites(sites: &[(&str, Option<&HotpatchSite>, usize)]) -> Result<()> {
 }
 
 macro_rules! win32_hooks {
-    ($( $dll:literal $api:ident($($arg:ident: $ty:ty),*) -> $ret:ty; )+) => {
+    ($( $dll:literal $api:ident => $or_fn:ident($($arg:ident: $ty:ty),*) -> $ret:ty; )+) => {
         $(
             mod $api {
                 use super::*;
                 pub(super) type Proc = unsafe extern "system" fn($($ty),*) -> $ret;
+                pub(super) static IAT_ORIGINAL: OnceLock<Proc> = OnceLock::new();
+
                 #[link(name = $dll)]
                 unsafe extern "system" {
                     #[link_name = stringify!($api)]
@@ -453,9 +342,7 @@ macro_rules! win32_hooks {
                 }
 
                 extern "system" fn select(caller: usize) -> Proc {
-                    // POQ computes its DirectDraw blit destination in Gfx3D.dll.
-                    let allow_poq_graphics = matches!(stringify!($api), "GetClientRect" | "ClientToScreen");
-                    if GAME_IMAGES.get().is_some_and(|images| images.contains(caller, allow_poq_graphics)) && bound_hwnd().is_some() {
+                    if CLASSIFIER.get().is_some_and(|c| c.is_game_caller(caller)) && bound_hwnd().is_some() {
                         hooks::$api
                     } else {
                         super::$api
@@ -469,8 +356,23 @@ macro_rules! win32_hooks {
                 pub(super) unsafe extern "system" fn dispatch($(_: $ty),*) -> $ret {
                     core::arch::naked_asm!("push dword ptr [esp]", "call {select}", "jmp eax", select = sym select);
                 }
+
+                #[allow(clippy::too_many_arguments)]
+                pub(super) unsafe extern "system" fn iat_entry($($arg: $ty),*) -> $ret {
+                    let physical = *IAT_ORIGINAL
+                        .get()
+                        .expect("published before replacing the import");
+                    if bound_hwnd().is_some() {
+                        // SAFETY: The original import and this callback have the same Win32 ABI.
+                        unsafe { hooks::$or_fn($($arg,)* physical) }
+                    } else {
+                        // SAFETY: Forwarding unchanged ABI arguments to the original import.
+                        unsafe { physical($($arg),*) }
+                    }
+                }
             }
 
+            #[allow(clippy::too_many_arguments)]
             pub(crate) unsafe extern "system" fn $api($($arg: $ty),*) -> $ret {
                 let physical = HOOKS.get().and_then(|h| h.$api.as_ref())
                     .map_or($api::imported as $api::Proc, |hook| hook.physical);
@@ -497,7 +399,7 @@ macro_rules! win32_hooks {
                             )
                         }.map_err(|e| Error::new(e.code(), format!("{}: {e}", stringify!($api))))?;
                         if hook.is_none() {
-                            crate::compat::log_msg(concat!(stringify!($api), ": no compatible Win32 hotpatch site; passing through"));
+                            crate::compat::log_msg(concat!(stringify!($api), ": no compatible Win32 hotpatch site; relying on IAT hook"));
                         }
                         hook
                     } else {
@@ -522,48 +424,97 @@ macro_rules! win32_hooks {
                     stringify!($api), self.$api.as_ref().map(|h| &h.site), $api::dispatch as *const () as usize
                 )),+])
             }
+
+            fn install_exe_imports(module: HMODULE) -> usize {
+                let mut installed = 0usize;
+                $(
+                    if stringify!($api) != "mciSendCommandA" || crate::window::movie::is_classic_road_rash() {
+                        let dll = CStr::from_bytes_with_nul(concat!($dll, ".dll\0").as_bytes())
+                            .expect("static DLL name");
+                        let name = CStr::from_bytes_with_nul(concat!(stringify!($api), "\0").as_bytes())
+                            .expect("static API name");
+                        // SAFETY: Each callback and saved function slot match the Win32 ABI of `$dll!$api`.
+                        if unsafe {
+                            install_exe_import(
+                                module,
+                                dll,
+                                name,
+                                &$api::IAT_ORIGINAL,
+                                $api::iat_entry as $api::Proc,
+                            )
+                        } {
+                            installed += 1;
+                        }
+                    }
+                )+
+                installed
+            }
         }
     };
 }
 
 win32_hooks! {
-    "winmm" mciSendCommandA(device: u32, msg: u32, flags: usize, params: usize) -> u32;
-    "user32" GetClientRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
-    "user32" GetWindowRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
-    "user32" GetSystemMetrics(index: i32) -> i32;
-    "user32" ClientToScreen(hwnd: HWND, pt: *mut POINT) -> BOOL;
-    "user32" ScreenToClient(hwnd: HWND, pt: *mut POINT) -> BOOL;
-    "user32" GetCursorPos(pt: *mut POINT) -> BOOL;
-    "user32" SetCursorPos(x: i32, y: i32) -> BOOL;
-    "user32" ClipCursor(rect: *const RECT) -> BOOL;
-    "user32" GetClipCursor(rect: *mut RECT) -> BOOL;
-    "user32" WindowFromPoint(point: POINT) -> HWND;
-    "user32" SetWindowPos(hwnd: HWND, insert_after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> BOOL;
-    "user32" BringWindowToTop(hwnd: HWND) -> BOOL;
-    "user32" SetForegroundWindow(hwnd: HWND) -> BOOL;
-    "user32" MoveWindow(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, repaint: BOOL) -> BOOL;
-    "user32" SetWindowLongA(hwnd: HWND, index: i32, new_long: i32) -> i32;
-    "user32" SetWindowLongW(hwnd: HWND, index: i32, new_long: i32) -> i32;
-    "gdi32" GetDeviceCaps(hdc: HDC, index: i32) -> i32;
-    "user32" SendMessageA(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
-    "user32" SendMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
-    "user32" CreateDialogParamA(hinst: HINSTANCE, template_name: PCSTR, parent: HWND, dlg_proc: DLGPROC, init_param: LPARAM) -> HWND;
-    "user32" CreateDialogIndirectParamA(hinst: HINSTANCE, template: *const DLGTEMPLATE, parent: HWND, dlg_proc: DLGPROC, init_param: LPARAM) -> HWND;
-    "user32" DialogBoxParamA(hinst: HINSTANCE, template_name: PCSTR, parent: HWND, dlg_proc: DLGPROC, init_param: LPARAM) -> isize;
-    "user32" DialogBoxIndirectParamA(hinst: HINSTANCE, template: *const DLGTEMPLATE, parent: HWND, dlg_proc: DLGPROC, init_param: LPARAM) -> isize;
+    "winmm" mciSendCommandA => mci_send_command_a_or(device: u32, msg: u32, flags: usize, params: usize) -> u32;
+    "user32" GetClientRect => get_client_rect_or(hwnd: HWND, rect: *mut RECT) -> BOOL;
+    "user32" GetWindowRect => get_window_rect_or(hwnd: HWND, rect: *mut RECT) -> BOOL;
+    "user32" GetSystemMetrics => get_system_metrics_or(index: i32) -> i32;
+    "user32" ClientToScreen => client_to_screen_or(hwnd: HWND, pt: *mut POINT) -> BOOL;
+    "user32" ScreenToClient => screen_to_client_or(hwnd: HWND, pt: *mut POINT) -> BOOL;
+    "user32" GetCursorPos => get_cursor_pos_or(pt: *mut POINT) -> BOOL;
+    "user32" SetCursorPos => set_cursor_pos_or(x: i32, y: i32) -> BOOL;
+    "user32" ClipCursor => clip_cursor_or(rect: *const RECT) -> BOOL;
+    "user32" GetClipCursor => get_clip_cursor_or(rect: *mut RECT) -> BOOL;
+    "user32" WindowFromPoint => window_from_point_or(point: POINT) -> HWND;
+    "user32" SetWindowPos => set_window_pos_or(hwnd: HWND, insert_after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> BOOL;
+    "user32" BringWindowToTop => bring_window_to_top_or(hwnd: HWND) -> BOOL;
+    "user32" SetForegroundWindow => set_foreground_window_or(hwnd: HWND) -> BOOL;
+    "user32" MoveWindow => move_window_or(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, repaint: BOOL) -> BOOL;
+    "user32" SetWindowLongA => set_window_long_or(hwnd: HWND, index: i32, new_long: i32) -> i32;
+    "user32" SetWindowLongW => set_window_long_or(hwnd: HWND, index: i32, new_long: i32) -> i32;
+    "user32" ShowWindow => show_window_or(hwnd: HWND, cmd: i32) -> BOOL;
+    "user32" GetWindowPlacement => get_window_placement_or(hwnd: HWND, placement: *mut WINDOWPLACEMENT) -> BOOL;
+    "user32" SetWindowPlacement => set_window_placement_or(hwnd: HWND, placement: *const WINDOWPLACEMENT) -> BOOL;
+    "user32" EnumDisplaySettingsA => enum_display_settings_a_or(device_name: PCSTR, mode_num: u32, dev_mode: *mut DEVMODEA) -> BOOL;
+    "user32" EnumDisplaySettingsW => enum_display_settings_w_or(device_name: PCWSTR, mode_num: u32, dev_mode: *mut DEVMODEW) -> BOOL;
+    "user32" EnumDisplaySettingsExA => enum_display_settings_ex_a_or(device_name: PCSTR, mode_num: u32, dev_mode: *mut DEVMODEA, flags: u32) -> BOOL;
+    "user32" EnumDisplaySettingsExW => enum_display_settings_ex_w_or(device_name: PCWSTR, mode_num: u32, dev_mode: *mut DEVMODEW, flags: u32) -> BOOL;
+    "user32" ChangeDisplaySettingsA => change_display_settings_a_or(dev_mode: *const DEVMODEA, flags: u32) -> i32;
+    "user32" ChangeDisplaySettingsW => change_display_settings_w_or(dev_mode: *const DEVMODEW, flags: u32) -> i32;
+    "user32" ChangeDisplaySettingsExA => change_display_settings_ex_a_or(device_name: PCSTR, dev_mode: *const DEVMODEA, hwnd: HWND, flags: u32, lparam: *const c_void) -> i32;
+    "user32" ChangeDisplaySettingsExW => change_display_settings_ex_w_or(device_name: PCWSTR, dev_mode: *const DEVMODEW, hwnd: HWND, flags: u32, lparam: *const c_void) -> i32;
+    "gdi32" GetDeviceCaps => get_device_caps_or(hdc: HDC, index: i32) -> i32;
+    "user32" SendMessageA => send_message_or(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+    "user32" SendMessageW => send_message_or(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+    "user32" CreateDialogParamA => create_dialog_param_a_or(hinst: HINSTANCE, template_name: PCSTR, parent: HWND, dlg_proc: DLGPROC, init_param: LPARAM) -> HWND;
+    "user32" CreateDialogIndirectParamA => create_dialog_indirect_param_a_or(hinst: HINSTANCE, template: *const DLGTEMPLATE, parent: HWND, dlg_proc: DLGPROC, init_param: LPARAM) -> HWND;
+    "user32" DialogBoxParamA => dialog_box_param_a_or(hinst: HINSTANCE, template_name: PCSTR, parent: HWND, dlg_proc: DLGPROC, init_param: LPARAM) -> isize;
+    "user32" DialogBoxIndirectParamA => dialog_box_indirect_param_a_or(hinst: HINSTANCE, template: *const DLGTEMPLATE, parent: HWND, dlg_proc: DLGPROC, init_param: LPARAM) -> isize;
 }
 
 /// Install once, outside the loader lock. Bind/unbind only changes the virtualization policy.
 pub fn ensure_installed() -> Result<()> {
     let _guard = INSTALL.lock();
-    if GAME_IMAGES.get().is_some() {
+    if CLASSIFIER.get().is_some() {
         return Ok(());
     }
     let module = super::current_module_handle()?;
-    let images = GameImages {
-        executable: module_image(module)?,
-        poq_graphics: poq_graphics_image(),
-    };
+    let classifier = ModuleClassifier::new(module)?;
+    if crate::compat::log_enabled() {
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "<unknown>".to_string());
+        let cfg = crate::config::get();
+        crate::compat::log_msg(&format!(
+            "hook init: exe={exe:?} dpi={} config=(windowed={} size={}x{} maintas={} noactivateapp={} singlecpu={})",
+            super::system_dpi(),
+            cfg.windowed,
+            cfg.width,
+            cfg.height,
+            cfg.maintas,
+            cfg.noactivateapp,
+            cfg.singlecpu,
+        ));
+    }
     if HOOKS.get().is_none() {
         let hooks = Hooks::prepare()?;
         // Publish every original trampoline before internal callers can use any of them.
@@ -573,7 +524,8 @@ pub fn ensure_installed() -> Result<()> {
         .get()
         .expect("hooks prepared under install lock")
         .install()?;
-    install_game_geometry_imports(module);
-    let _ = GAME_IMAGES.set(images);
+    let iat_count = Hooks::install_exe_imports(module);
+    crate::compat::log_msg(&format!("Win32 IAT hooks installed: {iat_count}"));
+    let _ = CLASSIFIER.set(classifier);
     Ok(())
 }

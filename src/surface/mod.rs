@@ -243,6 +243,15 @@ pub unsafe fn create_surface(
     let data = Arc::new(SurfaceSlot::new(data));
     let surface = register_surface_object(display, data, primary, attached)?;
     if primary {
+        if crate::compat::log_enabled() {
+            crate::compat::log_msg(&format!(
+                "CreateSurface(PRIMARY): {}x{}x{} backbuffers={}",
+                width,
+                height,
+                format.bytes() * 8,
+                count,
+            ));
+        }
         crate::window::set_mode(width, height, (format.bytes() * 8) as u32, true);
     }
     Ok(surface)

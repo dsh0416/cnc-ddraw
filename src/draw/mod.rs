@@ -23,13 +23,13 @@ use windows::Win32::Graphics::Gdi::{HDC, HMONITOR, PALETTEENTRY};
 use crate::ffi::{descriptor, ptr as ffi_ptr};
 use crate::win32::geometry::monitor_refresh_hz;
 use crate::win32::AtomicHwnd;
-use crate::window::{self, HostWindow};
+use crate::window;
 use crate::{clipper, compat, config, palette, surface};
 
 use display::{
     build_driver_caps, fill_device_identifier, fill_device_identifier2, make_hwnd,
-    mode_description, preferred_presentation_mode, set_active_display, WindowTransitionGuard,
-    DEFAULT_MODE, VIRTUAL_VIDMEM_BYTES,
+    mode_description, set_active_display, WindowTransitionGuard, DEFAULT_MODE,
+    VIRTUAL_VIDMEM_BYTES,
 };
 
 const ALREADY_INITIALIZED: HRESULT = HRESULT(0x8876_0005_u32 as i32);
@@ -87,17 +87,15 @@ pub fn create_uninitialized_draw() -> Result<IDirectDraw> {
 impl Drop for Draw {
     fn drop(&mut self) {
         let id = self.bind_id.load(Ordering::Acquire);
-        let owns_hooks = window::is_active_owner(id);
-        {
-            let mut display = self.display.lock();
-            if let Some(saved) = display.set_host(None) {
-                if owns_hooks {
-                    let _ = saved.restore();
-                }
-            }
-        }
         if id != 0 {
-            window::unbind_window(id);
+            if compat::log_enabled() {
+                compat::log_msg(&format!(
+                    "Draw::drop: bind_id={} active_owner={}",
+                    id,
+                    window::is_active_owner(id)
+                ));
+            }
+            window::release_window(id);
         }
     }
 }
@@ -480,11 +478,12 @@ impl IDirectDraw_Impl for Draw_Impl {
 
     fn RestoreDisplayMode(&self) -> Result<()> {
         let _transition = WindowTransitionGuard::acquire(&self.changing_window).ok();
-        window::set_scaling_active(self.bind_id.load(Ordering::Acquire), false);
-        let mut display = self.display.lock();
-        if let Some(saved) = display.set_host(None) {
-            let _ = saved.restore();
+        let id = self.bind_id.load(Ordering::Acquire);
+        if compat::log_enabled() {
+            compat::log_msg(&format!("RestoreDisplayMode: bind_id={id}"));
         }
+        window::on_restore_display_mode(id);
+        let mut display = self.display.lock();
         if self.display.registry().primary.strong_count() == 0 {
             (display.width, display.height, display.bpp) = DEFAULT_MODE;
             self.display
@@ -530,57 +529,50 @@ impl IDirectDraw_Impl for Draw_Impl {
         let _transition = WindowTransitionGuard::acquire(&self.changing_window)?;
         let manage_window = exclusive && !no_window_changes;
         let change_hwnd = self.current_hwnd() != hwnd;
+        let prev_id = self.bind_id.load(Ordering::Acquire);
+        if !change_hwnd
+            && (hwnd.is_invalid() || window::is_active_owner(prev_id))
+            && window::has_host_window() == manage_window
+            && self.exclusive.load(Ordering::Acquire) == exclusive
         {
-            let display = self.display.lock();
-            if !change_hwnd
-                && display.presentation.host.is_some() == manage_window
-                && self.exclusive.load(Ordering::Acquire) == exclusive
-            {
-                return Ok(());
-            }
+            return Ok(());
+        }
+        if compat::log_enabled() {
+            compat::log_msg(&format!(
+                "SetCooperativeLevel: hwnd={:?} flags={:#x} exclusive={} manage_window={} change_hwnd={}",
+                hwnd.0, flags, exclusive, manage_window, change_hwnd
+            ));
         }
         if change_hwnd && !hwnd.is_invalid() {
             crate::win32::original::ensure_installed().inspect_err(|err| {
                 compat::log_msg(&format!("installing Win32 hooks: {err}"));
             })?;
+            compat::apply_single_cpu_affinity();
         }
-        let mut display = self.display.lock();
-        if let Some(saved) = display.set_host(None) {
-            saved.restore()?;
-        }
-        if manage_window {
-            let cfg = config::get();
-            let (initial_mode, saved_rect) = preferred_presentation_mode(cfg);
-            let host = HostWindow::enter_with_saved_rect(
-                hwnd,
-                initial_mode,
-                display.width,
-                display.height,
-                cfg,
-                saved_rect,
-            )?;
-            display.set_host(Some(host));
-        }
+        let (logical_w, logical_h, _) = self.display.mode();
+        let cfg = config::get();
+        let id = window::acquire_window(
+            prev_id,
+            hwnd,
+            exclusive,
+            manage_window,
+            logical_w,
+            logical_h,
+            cfg,
+        )?;
         self.exclusive.store(exclusive, Ordering::Release);
         self.manage_window.store(manage_window, Ordering::Release);
+        self.bind_id.store(id, Ordering::Release);
+        let mut display = self.display.lock();
         if change_hwnd {
             display.presentation.bound_hwnd = make_hwnd(hwnd);
             display.presentation.renderer = None;
             display.consecutive_present_failures = 0;
             self.hwnd.store((!hwnd.is_invalid()).then_some(hwnd));
             self.cached_hz.store(0, Ordering::Relaxed);
-            let prev_id = self.bind_id.load(Ordering::Acquire);
-            if hwnd.is_invalid() {
-                window::unbind_window(prev_id);
-                self.bind_id.store(0, Ordering::Release);
-            } else {
-                compat::apply_single_cpu_affinity();
-                let id = window::bind_window(hwnd, exclusive);
-                self.bind_id.store(id, Ordering::Release);
-                set_active_display(&self.display);
-            }
-        } else {
-            window::set_scaling_active(self.bind_id.load(Ordering::Acquire), exclusive);
+        }
+        if !hwnd.is_invalid() {
+            set_active_display(&self.display);
         }
         let _ = self.display.present_locked(display);
         Ok(())
@@ -593,26 +585,36 @@ impl IDirectDraw_Impl for Draw_Impl {
         {
             return Err(E_INVALIDARG.into());
         }
+        if compat::log_enabled() {
+            compat::log_msg(&format!("SetDisplayMode: {width}x{height}x{bpp}"));
+        }
         let hwnd = self.current_hwnd();
         let cfg = config::get();
-        let _transition = WindowTransitionGuard::acquire(&self.changing_window)?;
-        let mut display = self.display.lock();
-        if self.exclusive.load(Ordering::Acquire) && !hwnd.is_invalid() {
-            if self.manage_window.load(Ordering::Acquire) && display.presentation.host.is_none() {
-                let (mode, saved_rect) = preferred_presentation_mode(cfg);
-                let host =
-                    HostWindow::enter_with_saved_rect(hwnd, mode, width, height, cfg, saved_rect)?;
-                display.set_host(Some(host));
-            } else if let Some(host) = display.presentation.host.as_mut() {
-                host.on_logical_mode_changed(width, height, cfg);
+        let id = self.bind_id.load(Ordering::Acquire);
+        let exclusive = self.exclusive.load(Ordering::Acquire);
+        let manage_window = self.manage_window.load(Ordering::Acquire);
+        {
+            let _transition = WindowTransitionGuard::acquire(&self.changing_window)?;
+            {
+                let mut display = self.display.lock();
+                (display.width, display.height, display.bpp) = (width, height, bpp);
+                self.display.store_mode(width, height, bpp);
             }
-            window::set_scaling_active(self.bind_id.load(Ordering::Acquire), true);
+            window::on_display_mode_changed(
+                id,
+                width,
+                height,
+                bpp,
+                exclusive && !hwnd.is_invalid(),
+                manage_window,
+                cfg,
+            )?;
+            if let Some(renderer) = self.display.lock().presentation.renderer.as_mut() {
+                renderer.sync_overlay();
+            }
         }
-        (display.width, display.height, display.bpp) = (width, height, bpp);
-        self.display.store_mode(width, height, bpp);
-        window::set_mode(width, height, bpp, true);
-        if let Some(renderer) = display.presentation.renderer.as_mut() {
-            renderer.sync_overlay();
+        if exclusive && !hwnd.is_invalid() {
+            window::notify_logical_mode(id, width, height, bpp);
         }
         Ok(())
     }

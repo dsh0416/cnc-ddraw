@@ -2,19 +2,19 @@
 #![forbid(unsafe_code)]
 
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use windows::core::{Error, Result, Weak as ComWeak, GUID};
-use windows::Win32::Foundation::{E_FAIL, HWND, RECT};
+use windows::Win32::Foundation::{E_FAIL, HWND};
 use windows::Win32::Graphics::DirectDraw::*;
 use windows::Win32::Graphics::Gdi::HDC;
 
 use crate::renderer::{PresentError, PresentOutcome, Renderer};
 use crate::surface::{self, SurfaceSlot};
 use crate::win32::hwnd::SendHwnd;
-use crate::window::{self, HostWindow, PresentationMode};
+use crate::window;
 use crate::{compat, config};
 
 pub(super) const DEFAULT_MODE: (u32, u32, u32) = (640, 480, 32);
@@ -22,47 +22,9 @@ pub(super) const VIRTUAL_VIDMEM_BYTES: u32 = 64 * 1024 * 1024;
 pub(super) const SURFACE_BUSY: windows::core::HRESULT =
     windows::core::HRESULT(0x8876_01ae_u32 as i32);
 
-static FULLSCREEN_COUNT: AtomicUsize = AtomicUsize::new(0);
 const FLUSH_MAX_DEFER: Duration = Duration::from_millis(16);
 
 static ACTIVE_DISPLAY: Mutex<Weak<DisplayShared>> = Mutex::new(Weak::new());
-
-#[derive(Clone, Copy, Default)]
-struct PresentationPreference {
-    mode: Option<PresentationMode>,
-    saved_windowed_rect: Option<RECT>,
-}
-
-static PRESENTATION_PREF: Mutex<PresentationPreference> = Mutex::new(PresentationPreference {
-    mode: None,
-    saved_windowed_rect: None,
-});
-
-pub(super) fn preferred_presentation_mode(
-    cfg: &config::Config,
-) -> (PresentationMode, Option<RECT>) {
-    let pref = *PRESENTATION_PREF.lock().unwrap_or_else(|e| e.into_inner());
-    let mode = pref.mode.unwrap_or(if cfg.windowed {
-        PresentationMode::Windowed
-    } else {
-        PresentationMode::BorderlessFullscreen
-    });
-    (mode, pref.saved_windowed_rect)
-}
-
-fn record_presentation_preference(mode: PresentationMode, saved_windowed_rect: Option<RECT>) {
-    let mut pref = PRESENTATION_PREF.lock().unwrap_or_else(|e| e.into_inner());
-    pref.mode = Some(mode);
-    if let Some(rc) = saved_windowed_rect {
-        pref.saved_windowed_rect = Some(rc);
-    }
-}
-
-#[cfg(test)]
-pub(super) fn reset_presentation_preference_for_test() {
-    *PRESENTATION_PREF.lock().unwrap_or_else(|e| e.into_inner()) =
-        PresentationPreference::default();
-}
 
 struct DrawHostCallbacks;
 
@@ -103,7 +65,7 @@ fn active_display() -> Option<Arc<DisplayShared>> {
 }
 
 pub fn is_fullscreen_active() -> bool {
-    FULLSCREEN_COUNT.load(Ordering::Relaxed) > 0
+    window::is_fullscreen_active()
 }
 
 pub fn flush_pending_present(from_timer: bool) {
@@ -138,34 +100,22 @@ pub fn toggle_fullscreen_hotkey() {
     };
     let (lw, lh) = (d.width, d.height);
     let cfg = config::get();
-    if let Some(host) = d.presentation.host.as_mut() {
-        let was_fs = host.is_fullscreen();
-        if let Ok(new_mode) = host.toggle_mode(lw, lh, cfg) {
-            record_presentation_preference(new_mode, host.saved_windowed_rect());
-            let now_fs = new_mode == PresentationMode::BorderlessFullscreen;
-            if !was_fs && now_fs {
-                FULLSCREEN_COUNT.fetch_add(1, Ordering::Relaxed);
-            } else if was_fs && !now_fs {
-                FULLSCREEN_COUNT.fetch_sub(1, Ordering::Relaxed);
-            }
-            if let Some(renderer) = d.presentation.renderer.as_mut() {
-                renderer.sync_overlay();
-            }
-            let _ = display.present_locked(d);
+    if window::toggle_fullscreen(lw, lh, cfg) {
+        if let Some(renderer) = d.presentation.renderer.as_mut() {
+            renderer.sync_overlay();
         }
+        let _ = display.present_locked(d);
     }
 }
 
 pub fn on_host_window_changed() {
+    window::ensure_borderless_fullscreen();
     let Some(display) = active_display() else {
         return;
     };
     let Some(mut d) = display.try_lock() else {
         return;
     };
-    if let Some(host) = d.presentation.host.as_ref() {
-        let _ = host.ensure_borderless_fullscreen();
-    }
     if let Some(renderer) = d.presentation.renderer.as_mut() {
         renderer.sync_overlay();
     }
@@ -409,26 +359,9 @@ pub struct Display {
 pub(super) struct Presentation {
     pub(super) bound_hwnd: SendHwnd,
     pub(super) renderer: Option<Renderer>,
-    pub(super) host: Option<HostWindow>,
 }
 
 impl Display {
-    pub(super) fn set_host(&mut self, next: Option<HostWindow>) -> Option<HostWindow> {
-        let prev = std::mem::replace(&mut self.presentation.host, next);
-        let was_fs = prev.as_ref().is_some_and(HostWindow::is_fullscreen);
-        let now_fs = self
-            .presentation
-            .host
-            .as_ref()
-            .is_some_and(HostWindow::is_fullscreen);
-        if !was_fs && now_fs {
-            FULLSCREEN_COUNT.fetch_add(1, Ordering::Relaxed);
-        } else if was_fs && !now_fs {
-            FULLSCREEN_COUNT.fetch_sub(1, Ordering::Relaxed);
-        }
-        prev
-    }
-
     fn present_now(
         &mut self,
         shared: &DisplayShared,
@@ -653,51 +586,4 @@ pub(super) fn fill_device_identifier2() -> DDDEVICEIDENTIFIER2 {
 
 pub(super) fn make_hwnd(hwnd: HWND) -> SendHwnd {
     SendHwnd(hwnd)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn presentation_preference_overrides_ini_default_and_preserves_windowed_rect() {
-        reset_presentation_preference_for_test();
-        let windowed_cfg = config::Config {
-            windowed: true,
-            ..config::Config::default()
-        };
-        let fullscreen_cfg = config::Config {
-            windowed: false,
-            ..config::Config::default()
-        };
-
-        assert_eq!(
-            preferred_presentation_mode(&windowed_cfg),
-            (PresentationMode::Windowed, None)
-        );
-        assert_eq!(
-            preferred_presentation_mode(&fullscreen_cfg),
-            (PresentationMode::BorderlessFullscreen, None)
-        );
-
-        let rect = RECT {
-            left: 120,
-            top: 80,
-            right: 920,
-            bottom: 680,
-        };
-        record_presentation_preference(PresentationMode::BorderlessFullscreen, Some(rect));
-        assert_eq!(
-            preferred_presentation_mode(&windowed_cfg),
-            (PresentationMode::BorderlessFullscreen, Some(rect))
-        );
-
-        record_presentation_preference(PresentationMode::Windowed, None);
-        assert_eq!(
-            preferred_presentation_mode(&fullscreen_cfg),
-            (PresentationMode::Windowed, Some(rect))
-        );
-
-        reset_presentation_preference_for_test();
-    }
 }

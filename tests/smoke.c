@@ -38,6 +38,45 @@ typedef BOOL (WINAPI *SetWindowPosFn)(HWND, HWND, int, int, int, int, UINT);
 typedef BOOL (WINAPI *MoveWindowFn)(HWND, int, int, int, int, BOOL);
 typedef LONG (WINAPI *SetWindowLongAFn)(HWND, int, LONG);
 typedef LONG (WINAPI *SetWindowLongWFn)(HWND, int, LONG);
+typedef int (WINAPI *GetSystemMetricsFn)(int);
+typedef BOOL (WINAPI *ShowWindowFn)(HWND, int);
+typedef BOOL (WINAPI *EnumDisplaySettingsAFn)(LPCSTR, DWORD, DEVMODEA *);
+typedef LONG (WINAPI *ChangeDisplaySettingsAFn)(DEVMODEA *, DWORD);
+
+typedef struct {
+    unsigned wm_size_count;
+    int last_size_w;
+    int last_size_h;
+    int last_disp_bpp;
+    int last_disp_w;
+    int last_disp_h;
+    int monitor_w;
+    int monitor_h;
+    BOOL saw_unexpected_monitor_size;
+} YrWndState;
+
+static YrWndState g_yr_state;
+
+static LRESULT CALLBACK yr_lifecycle_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_SIZE) {
+        int w = LOWORD(lp);
+        int h = HIWORD(lp);
+        g_yr_state.wm_size_count++;
+        g_yr_state.last_size_w = w;
+        g_yr_state.last_size_h = h;
+        if (w == g_yr_state.monitor_w && h == g_yr_state.monitor_h) {
+            g_yr_state.saw_unexpected_monitor_size = TRUE;
+        }
+        return 0;
+    }
+    if (msg == WM_DISPLAYCHANGE) {
+        g_yr_state.last_disp_bpp = (int)wp;
+        g_yr_state.last_disp_w = LOWORD(lp);
+        g_yr_state.last_disp_h = HIWORD(lp);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
 
 static HRESULT WINAPI count_modes_cb(DDSURFACEDESC2 *desc, void *ctx) {
     unsigned *count = (unsigned *)ctx;
@@ -576,6 +615,10 @@ static int exercise_client_origin(IDirectDraw *draw) {
     const MoveWindowFn initial_move_window = MoveWindow;
     const SetWindowLongAFn initial_set_window_long_a = SetWindowLongA;
     const SetWindowLongWFn initial_set_window_long_w = SetWindowLongW;
+    const GetSystemMetricsFn initial_get_system_metrics = GetSystemMetrics;
+    const ShowWindowFn initial_show_window = ShowWindow;
+    const EnumDisplaySettingsAFn initial_enum_display_settings_a = EnumDisplaySettingsA;
+    const ChangeDisplaySettingsAFn initial_change_display_settings_a = ChangeDisplaySettingsA;
     const POINT zero = {0, 0};
     POINT physical = {0, 0};
     POINT point = {0, 0};
@@ -615,9 +658,21 @@ static int exercise_client_origin(IDirectDraw *draw) {
     REQUIRE(MoveWindow != initial_move_window);
     REQUIRE(SetWindowLongA != initial_set_window_long_a);
     REQUIRE(SetWindowLongW != initial_set_window_long_w);
+    REQUIRE(GetSystemMetrics != initial_get_system_metrics);
+    REQUIRE(ShowWindow != initial_show_window);
+    REQUIRE(EnumDisplaySettingsA != initial_enum_display_settings_a);
+    REQUIRE(ChangeDisplaySettingsA != initial_change_display_settings_a);
     CHECK(IDirectDraw_SetDisplayMode(draw, 640, 480, 16));
     REQUIRE(GetWindowRect(menu, &menu_rect) && EqualRect(&menu_rect, &logical_menu));
     REQUIRE(GetClientRect(window, &client_rect) && EqualRect(&client_rect, &logical_client));
+    REQUIRE(GetSystemMetrics(SM_CXSCREEN) == 640 && GetSystemMetrics(SM_CYSCREEN) == 480);
+    {
+        DEVMODEA dm = {0};
+        dm.dmSize = sizeof(dm);
+        REQUIRE(EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm));
+        REQUIRE(dm.dmPelsWidth == 640 && dm.dmPelsHeight == 480 && dm.dmBitsPerPel == 16);
+        REQUIRE(ChangeDisplaySettingsA(&dm, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL);
+    }
 
     // Bound window resize/restyle calls must be ignored while scaling is active.
     REQUIRE(SetWindowPos(window, HWND_TOP, 10, 20, 200, 150, SWP_NOACTIVATE));
@@ -669,6 +724,115 @@ static int exercise_client_origin(IDirectDraw *draw) {
     return 0;
 }
 
+static int exercise_yr_lifecycle(HMODULE dll) {
+    CreateFn create = (CreateFn)GetProcAddress(dll, "DirectDrawCreate");
+    IsWindowedFn is_windowed = (IsWindowedFn)GetProcAddress(dll, "DDIsWindowed");
+    WNDCLASSW wc = {0};
+    HWND window;
+    MONITORINFO monitor = {0};
+    IDirectDraw *dd = NULL;
+    DEVMODEA dma = {0};
+    DEVMODEW dmw = {0};
+    WINDOWPLACEMENT wp = {0};
+    RECT rc;
+    HDC screen_dc;
+
+    REQUIRE(create && is_windowed);
+    wc.lpfnWndProc = yr_lifecycle_wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"CncDdrawYrLifecycleTest";
+    RegisterClassW(&wc);
+
+    memset(&g_yr_state, 0, sizeof(g_yr_state));
+    window = CreateWindowExW(0, wc.lpszClassName, L"Yuri's Revenge", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                             200, 150, 800, 600, NULL, NULL, wc.hInstance, NULL);
+    REQUIRE(window);
+    monitor.cbSize = sizeof(monitor);
+    REQUIRE(GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor));
+    g_yr_state.monitor_w = monitor.rcMonitor.right - monitor.rcMonitor.left;
+    g_yr_state.monitor_h = monitor.rcMonitor.bottom - monitor.rcMonitor.top;
+    // Reset any initial CreateWindow WM_SIZE before DirectDraw binds the window.
+    g_yr_state.wm_size_count = 0;
+    g_yr_state.saw_unexpected_monitor_size = FALSE;
+
+    // Phase 1: Main menu at 800x600x16.
+    CHECK(create(NULL, &dd, NULL));
+    CHECK(IDirectDraw_SetCooperativeLevel(dd, window, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN));
+    REQUIRE(is_windowed() == FALSE);
+    REQUIRE(!g_yr_state.saw_unexpected_monitor_size);
+    CHECK(IDirectDraw_SetDisplayMode(dd, 800, 600, 16));
+    REQUIRE(!g_yr_state.saw_unexpected_monitor_size);
+    REQUIRE(g_yr_state.last_size_w == 800 && g_yr_state.last_size_h == 600);
+    REQUIRE(g_yr_state.last_disp_bpp == 16 && g_yr_state.last_disp_w == 800 && g_yr_state.last_disp_h == 600);
+    REQUIRE(GetSystemMetrics(SM_CXSCREEN) == 800 && GetSystemMetrics(SM_CYSCREEN) == 600);
+    REQUIRE(GetClientRect(window, &rc) && rc.right == 800 && rc.bottom == 600);
+    dma.dmSize = sizeof(dma);
+    REQUIRE(EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dma));
+    REQUIRE(dma.dmPelsWidth == 800 && dma.dmPelsHeight == 600 && dma.dmBitsPerPel == 16);
+    dmw.dmSize = sizeof(dmw);
+    REQUIRE(EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dmw));
+    REQUIRE(dmw.dmPelsWidth == 800 && dmw.dmPelsHeight == 600 && dmw.dmBitsPerPel == 16);
+    wp.length = sizeof(wp);
+    REQUIRE(GetWindowPlacement(window, &wp));
+    REQUIRE(wp.rcNormalPosition.left == 0 && wp.rcNormalPosition.top == 0
+            && wp.rcNormalPosition.right == 800 && wp.rcNormalPosition.bottom == 600);
+    // Game attempts to maximize, restore, reposition, or re-style the host window must be blocked.
+    ShowWindow(window, SW_SHOWMAXIMIZED);
+    ShowWindow(window, SW_SHOWNORMAL);
+    REQUIRE(SetWindowPlacement(window, &wp));
+    REQUIRE(SetWindowPos(window, HWND_TOP, 0, 0, 640, 480, SWP_NOACTIVATE));
+    REQUIRE(MoveWindow(window, 10, 10, 640, 480, FALSE));
+    SetWindowLongA(window, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+    REQUIRE((GetWindowLongW(window, GWL_STYLE) & WS_OVERLAPPEDWINDOW) == 0);
+    REQUIRE(!g_yr_state.saw_unexpected_monitor_size);
+
+    // Phase 2: Enter skirmish at 1280x720x16 (distinct from 800x600 and 1080p/2K monitors).
+    CHECK(IDirectDraw_RestoreDisplayMode(dd));
+    REQUIRE(IDirectDraw_Release(dd) == 0);
+    dd = NULL;
+    REQUIRE(!g_yr_state.saw_unexpected_monitor_size);
+
+    CHECK(create(NULL, &dd, NULL));
+    CHECK(IDirectDraw_SetCooperativeLevel(dd, window, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN));
+    REQUIRE(is_windowed() == FALSE);
+    REQUIRE(!g_yr_state.saw_unexpected_monitor_size);
+    CHECK(IDirectDraw_SetDisplayMode(dd, 1280, 720, 16));
+    REQUIRE(!g_yr_state.saw_unexpected_monitor_size);
+    REQUIRE(g_yr_state.last_size_w == 1280 && g_yr_state.last_size_h == 720);
+    REQUIRE(GetSystemMetrics(SM_CXSCREEN) == 1280 && GetSystemMetrics(SM_CYSCREEN) == 720);
+    REQUIRE(GetClientRect(window, &rc) && rc.right == 1280 && rc.bottom == 720);
+    REQUIRE(EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dma));
+    REQUIRE(dma.dmPelsWidth == 1280 && dma.dmPelsHeight == 720 && dma.dmBitsPerPel == 16);
+    screen_dc = GetDC(NULL);
+    REQUIRE(screen_dc != NULL);
+    REQUIRE(GetDeviceCaps(screen_dc, HORZRES) == 1280
+            && GetDeviceCaps(screen_dc, VERTRES) == 720
+            && GetDeviceCaps(screen_dc, BITSPIXEL) == 16);
+    ReleaseDC(NULL, screen_dc);
+
+    // Phase 3: End skirmish -> return to 800x600x16 menu while remaining fullscreen.
+    CHECK(IDirectDraw_RestoreDisplayMode(dd));
+    REQUIRE(IDirectDraw_Release(dd) == 0);
+    dd = NULL;
+
+    CHECK(create(NULL, &dd, NULL));
+    CHECK(IDirectDraw_SetCooperativeLevel(dd, window, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN));
+    REQUIRE(is_windowed() == FALSE);
+    CHECK(IDirectDraw_SetDisplayMode(dd, 800, 600, 16));
+    REQUIRE(is_windowed() == FALSE);
+    REQUIRE(!g_yr_state.saw_unexpected_monitor_size);
+    REQUIRE(g_yr_state.last_size_w == 800 && g_yr_state.last_size_h == 600);
+    REQUIRE(GetSystemMetrics(SM_CXSCREEN) == 800 && GetSystemMetrics(SM_CYSCREEN) == 600);
+    REQUIRE(EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dma));
+    REQUIRE(dma.dmPelsWidth == 800 && dma.dmPelsHeight == 600 && dma.dmBitsPerPel == 16);
+
+    CHECK(IDirectDraw_RestoreDisplayMode(dd));
+    REQUIRE(IDirectDraw_Release(dd) == 0);
+    DestroyWindow(window);
+    puts("Yuri's Revenge lifecycle smoke test passed");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     wchar_t path[MAX_PATH];
     const DWORD len = GetModuleFileNameW(NULL, path, MAX_PATH);
@@ -690,7 +854,10 @@ int main(int argc, char **argv) {
     REQUIRE(create);
     CHECK(create(NULL, &draw, NULL));
     if (argc == 2 && strcmp(argv[1], "--client-origin") == 0) {
-        const int result = exercise_client_origin(draw);
+        int result = exercise_client_origin(draw);
+        if (result == 0) {
+            result = exercise_yr_lifecycle(dll);
+        }
         FreeLibrary(dll);
         return result;
     }

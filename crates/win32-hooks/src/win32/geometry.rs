@@ -4,8 +4,8 @@ use std::mem::size_of;
 use windows::core::{Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplaySettingsW, GetMonitorInfoW, MapWindowPoints, MonitorFromWindow, DEVMODEW,
-    ENUM_CURRENT_SETTINGS, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MapWindowPoints, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -136,6 +136,7 @@ pub fn monitor_refresh_hz(hwnd: HWND) -> Option<u32> {
     };
     // SAFETY: `device_name` is NULL or points into the NUL-terminated `monitor.szDevice`, and
     // `mode.dmSize` is initialized.
-    let ok = unsafe { EnumDisplaySettingsW(device_name, ENUM_CURRENT_SETTINGS, &mut mode) };
+    let ok =
+        unsafe { original::EnumDisplaySettingsW(device_name, ENUM_CURRENT_SETTINGS.0, &mut mode) };
     (ok.as_bool() && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
 }
