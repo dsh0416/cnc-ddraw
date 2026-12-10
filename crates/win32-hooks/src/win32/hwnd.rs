@@ -229,6 +229,11 @@ pub(crate) fn set_window_pos(
     }
 }
 
+pub(crate) fn set_foreground_window(hwnd: HWND) -> bool {
+    // SAFETY: SetForegroundWindow validates the HWND internally.
+    unsafe { original::SetForegroundWindow(hwnd).as_bool() }
+}
+
 pub(crate) fn destroy_window(hwnd: HWND) {
     // SAFETY: DestroyWindow validates the HWND internally.
     unsafe {

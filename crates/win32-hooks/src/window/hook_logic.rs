@@ -23,14 +23,13 @@ use crate::win32::geometry::{
     set_cursor_pos, window_rect,
 };
 use crate::win32::hwnd::{
-    desktop_window, enum_thread_windows, ex_style, foreground_window, is_child, is_iconic,
-    is_visible, kill_timer, post_message, set_window_pos, style,
+    desktop_window, enum_thread_windows, ex_style, is_child, is_iconic, is_visible, kill_timer,
+    post_message, set_window_pos, style,
 };
 
 use super::input::{
-    client_origin_in_bound, client_to_logical, hit_test_logical_child, is_mouse_message,
-    is_native_modal_dialog_target, is_related_dialog_window, is_same_process_window,
-    logical_to_client,
+    client_origin_in_bound, client_to_logical, hit_test_logical_child, is_game_foreground,
+    is_mouse_message, is_native_modal_dialog_target, is_related_dialog_window, logical_to_client,
 };
 use super::overlay::ensure_present_on_top_if_active;
 use super::{
@@ -51,10 +50,35 @@ pub(super) fn reset_tracking() {
     LAST_BOUND_ORIGIN_VALID.store(false, Ordering::Relaxed);
 }
 
-fn is_game_foreground(bound: HWND) -> bool {
-    let fg = foreground_window();
-    !fg.is_invalid()
-        && (fg == bound || is_related_dialog_window(bound, fg) || is_same_process_window(fg))
+fn shield_focus_message(
+    msg: u32,
+    wparam: WPARAM,
+    shield_focus: bool,
+    activate_passed: &AtomicBool,
+    activateapp_passed: &AtomicBool,
+) -> Option<SubclassAction> {
+    if !shield_focus {
+        return None;
+    }
+    match msg {
+        WM_KILLFOCUS | WM_NCACTIVATE => Some(SubclassAction::DefWindowProc),
+        WM_ACTIVATE => {
+            let active = (wparam.0 & 0xffff) != 0;
+            if active && !activate_passed.swap(true, Ordering::Relaxed) {
+                None
+            } else {
+                Some(SubclassAction::DefWindowProc)
+            }
+        }
+        WM_ACTIVATEAPP => {
+            if wparam.0 != 0 && !activateapp_passed.swap(true, Ordering::Relaxed) {
+                None
+            } else {
+                Some(SubclassAction::DefWindowProc)
+            }
+        }
+        _ => None,
+    }
 }
 
 fn is_non_client_or_frame_message(msg: u32) -> bool {
@@ -656,17 +680,6 @@ pub(super) fn handle_subclass_message(
     }
     let is_fullscreen = super::host_callbacks().is_some_and(|cb| cb.is_fullscreen_active());
     let shield_focus = is_scaling_active() && (config::get().noactivateapp || !is_fullscreen);
-    if shield_focus && matches!(msg, WM_KILLFOCUS | WM_NCACTIVATE) {
-        return SubclassAction::DefWindowProc;
-    }
-    if msg == WM_ACTIVATE && shield_focus {
-        let active = (wparam.0 & 0xffff) != 0;
-        if !activate_passed.swap(true, Ordering::Relaxed) && active {
-            // Allow the initial activation through once so the game initializes its focus flag.
-        } else {
-            return SubclassAction::DefWindowProc;
-        }
-    }
     if msg == WM_ACTIVATEAPP {
         if wparam.0 == 0 {
             set_in_size_move(false);
@@ -679,13 +692,15 @@ pub(super) fn handle_subclass_message(
                 let _ = post_message(hwnd, WM_SYSKEYUP, WPARAM(VK_MENU_CODE), LPARAM(0));
             }
         }
-        if shield_focus {
-            if !activateapp_passed.swap(true, Ordering::Relaxed) && wparam.0 != 0 {
-                // Allow initial activation once.
-            } else {
-                return SubclassAction::DefWindowProc;
-            }
-        }
+    }
+    if let Some(action) = shield_focus_message(
+        msg,
+        wparam,
+        shield_focus,
+        activate_passed,
+        activateapp_passed,
+    ) {
+        return action;
     }
     if matches!(msg, WM_MOVE | WM_SIZE | WM_WINDOWPOSCHANGED) && is_bound {
         sync_popups_after_bound_move(hwnd);
@@ -881,6 +896,38 @@ mod tests {
                 &alt,
             ),
             SubclassAction::ForwardMessage(WM_DISPLAYCHANGE, WPARAM(16), lp) if lp == size_lp
+        ));
+    }
+
+    #[test]
+    fn deactivation_does_not_consume_initial_activation_passthrough() {
+        let act = AtomicBool::new(false);
+        let act_app = AtomicBool::new(false);
+
+        // Initial deactivation must be shielded without consuming the one-shot pass-through.
+        assert!(matches!(
+            shield_focus_message(WM_ACTIVATE, WPARAM(0), true, &act, &act_app),
+            Some(SubclassAction::DefWindowProc)
+        ));
+        assert!(!act.load(Ordering::Relaxed));
+
+        assert!(matches!(
+            shield_focus_message(WM_ACTIVATEAPP, WPARAM(0), true, &act, &act_app),
+            Some(SubclassAction::DefWindowProc)
+        ));
+        assert!(!act_app.load(Ordering::Relaxed));
+
+        // The subsequent real activation must pass through once so the game initializes focus/audio.
+        assert!(shield_focus_message(WM_ACTIVATE, WPARAM(1), true, &act, &act_app).is_none());
+        assert!(act.load(Ordering::Relaxed));
+
+        assert!(shield_focus_message(WM_ACTIVATEAPP, WPARAM(1), true, &act, &act_app).is_none());
+        assert!(act_app.load(Ordering::Relaxed));
+
+        // Later activations/deactivations are shielded.
+        assert!(matches!(
+            shield_focus_message(WM_ACTIVATEAPP, WPARAM(1), true, &act, &act_app),
+            Some(SubclassAction::DefWindowProc)
         ));
     }
 }

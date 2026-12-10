@@ -14,8 +14,8 @@ use crate::win32::current_process_id;
 use crate::win32::geometry::{client_rect, client_to_screen, screen_to_client, window_rect};
 use crate::win32::hwnd::{
     children, class_name, def_window_proc_w, enum_thread_windows, foreground_window, is_child,
-    is_visible, owner, parent, post_message, send_message_w, style, window_process_id,
-    window_thread_id,
+    is_visible, owner, parent, post_message, send_message_w, set_foreground_window, style,
+    window_process_id, window_thread_id,
 };
 
 use super::overlay::keep_present_on_top;
@@ -110,6 +110,22 @@ pub(crate) fn is_same_process_window(hwnd: HWND) -> bool {
     }
     let pid = window_process_id(hwnd);
     pid != 0 && pid == current_process_id()
+}
+
+pub(crate) fn is_game_foreground(bound: HWND) -> bool {
+    let fg = foreground_window();
+    !fg.is_invalid()
+        && (fg == bound || is_related_dialog_window(bound, fg) || is_same_process_window(fg))
+}
+
+fn activate_bound_if_unfocused(bound: HWND) {
+    if !bound.is_invalid()
+        && !is_disabled(bound)
+        && !native_modal_is_foreground(bound)
+        && !is_game_foreground(bound)
+    {
+        let _ = set_foreground_window(bound);
+    }
 }
 
 pub(crate) fn is_related_dialog_window(bound: HWND, hwnd: HWND) -> bool {
@@ -245,7 +261,15 @@ pub(crate) fn is_mouse_message(msg: u32) -> bool {
 /// without stealing window focus.
 pub(crate) fn present_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => {
+            // Keep the overlay itself non-activating so it never steals focus from game dialogs,
+            // but foreground the underlying game window when the user clicks back into the game
+            // from another application (otherwise DirectSound stays muted in borderless mode).
+            if let Some(bound) = bound_hwnd() {
+                activate_bound_if_unfocused(bound);
+            }
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
         WM_NCHITTEST => {
             return if logical_mode().is_some_and(|(bound, ..)| !native_modal_is_foreground(bound)) {
                 LRESULT(HTCLIENT as isize)
@@ -263,6 +287,7 @@ pub(crate) fn present_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 logical_mode().filter(|&(bound, ..)| !native_modal_is_foreground(bound))
             {
                 if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+                    activate_bound_if_unfocused(bound);
                     keep_present_on_top(bound, hwnd);
                 }
                 let raw = lparam.0 as u32;
